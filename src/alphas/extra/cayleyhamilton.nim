@@ -5,7 +5,12 @@ export matinv
 export matexp
 getOptimPragmas()
 
-proc eigs3(e0,e1,e2: var auto; tr,p2,det: auto; eps: float) {.alwaysInline.} =
+proc eigs3(e0,e1,e2,shift: var auto; tr,p2,det: auto; eps: float) {.alwaysInline.} =
+  ## Eigenvalues of the 3x3 positive Hermitian matrix Q with trace tr,
+  ## tr(Q^2) = p2 and det(Q) = det. If the smallest eigenvalue is below eps,
+  ## all three are raised by shift = eps - min eigenvalue (else shift = 0),
+  ## i.e. these are the eigenvalues of Q + shift. Callers that build a matrix
+  ## function from them must apply it to Q + shift, not to Q.
   mixin sin,cos,acos
   var veps {.noinit.}: type(e0)
   var vzero {.noinit.}: type(e0)
@@ -43,7 +48,7 @@ proc eigs3(e0,e1,e2: var auto; tr,p2,det: auto; eps: float) {.alwaysInline.} =
   veps := eps
   vzero := 0.0
   let emin = min(e0, min(e1, e2))
-  let shift = max(veps - emin, vzero)
+  shift = max(veps - emin, vzero)
   e0 += shift
   e1 += shift
   e2 += shift
@@ -62,8 +67,11 @@ template rsqrtPHM2(r:typed; x:typed) =
   r := c0 - c1*x
 
 proc rsqrtPHM3f(c0,c1,c2:var auto; tr,p2,det:auto; eps:float) {.alwaysInline.} =
-  var l0,l1,l2 {.noInit.}: type(tr)
-  eigs3(l0,l1,l2,tr,p2,det,eps)
+  ## Coefficients with (Q + s)^{-1/2} = c0 + c1 Q + c2 Q^2, where s is the
+  ## eigenvalue shift from eigs3 (s = 0 unless the smallest eigenvalue of Q
+  ## is below eps, in which case the result is the regulated inverse root).
+  var l0,l1,l2,s {.noInit.}: type(tr)
+  eigs3(l0,l1,l2,s,tr,p2,det,eps)
   let sl0 = sqrt(l0)
   let sl1 = sqrt(l1)
   let sl2 = sqrt(l2)
@@ -71,9 +79,17 @@ proc rsqrtPHM3f(c0,c1,c2:var auto; tr,p2,det:auto; eps:float) {.alwaysInline.} =
   let w = sl0 * sl1 * sl2
   let d = w*(sl0+sl1)*(sl0+sl2)*(sl1+sl2)
   let di = 1/d
-  c0 = (w*u*u+l0*sl0*(l1+l2)+l1*sl1*(l0+l2)+l2*sl2*(l0+l1))*di
-  c1 = -(tr*u+w)*di
-  c2 = u*di
+  # Cayley-Hamilton coefficients of (Q + s)^{-1/2} as a polynomial in Q + s;
+  # l0,l1,l2 are the eigenvalues of Q + s and its trace is tr + 3 s
+  let c0s = (w*u*u+l0*sl0*(l1+l2)+l1*sl1*(l0+l2)+l2*sl2*(l0+l1))*di
+  let c1s = -((tr + 3.0*s)*u+w)*di
+  let c2s = u*di
+  # Re-expand as a polynomial in Q, since rsqrtPHM3 applies it to Q itself:
+  # c0s + c1s (Q+s) + c2s (Q+s)^2 = (c0s + s c1s + s^2 c2s) + (c1s + 2 s c2s) Q + c2s Q^2
+  # (for s = 0 this reduces exactly to the unregulated coefficients)
+  c0 = c0s + s*(c1s + s*c2s)
+  c1 = c1s + 2.0*s*c2s
+  c2 = c2s
 
 template rsqrtPHM3(r:typed; x:typed; eps:typed) =
   let tr = trace(x).re
