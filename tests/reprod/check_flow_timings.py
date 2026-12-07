@@ -66,6 +66,8 @@ def inspect_report(work, backend, solver, *, steps=5, intervals=1):
         "source_generation": fields+(1 if mode=="random-wall" else 0),
         "gauge_input": 1, "output_io": 3, "flow_diagnostics": 1, "other": 1,
     }
+    if report.get("measurement_backend", "cpu") == "gpu":
+        expected["flow_setup"] = 4*intervals+2
     for phase, segments in expected.items():
         entry = phases[phase]
         assert entry["rank_max_segments"] == segments, (work.name,phase,entry,segments)

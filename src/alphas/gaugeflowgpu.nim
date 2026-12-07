@@ -8,7 +8,7 @@ export halodevice
 
 # Expand scalar matrix helpers on the CPU fallback exactly as for a device
 # kernel. This also keeps their temporary values inside the site loop.
-template onFlowGpu(n: untyped, body: untyped) =
+template onFlowGpu*(n: untyped, body: untyped) =
   when backendIsCpu:
     onGpu(n):
       inlineProcs:
@@ -18,10 +18,10 @@ template onFlowGpu(n: untyped, body: untyped) =
       body
 
 type
-  GaugePath = object
-    steps: seq[int32] # +/- (axis+1), traversed from the output site
-    weight: float
-  DevicePaths = ref object
+  GaugePath* = object
+    steps*: seq[int32] # +/- (axis+1), traversed from the output site
+    weight*: float
+  DevicePaths* = ref object
     steps, lengths: seq[int32]
     weights: seq[float]
   GaugeFlowGpu*[H,E,F] = ref object
@@ -31,9 +31,10 @@ type
     first: seq[F]
     phase: seq[int32]
     fatPaths1, fatPaths2, longPaths, forcePaths: seq[DevicePaths]
+    fatPathsNoNaik: seq[DevicePaths]
     closed: bool
 
-proc path(steps: seq[int32], weight: float): GaugePath =
+proc path*(steps: seq[int32], weight: float): GaugePath =
   GaugePath(steps: steps, weight: weight)
 proc wrap(p: seq[int32], d: int32): seq[int32] = @[d] & p & @[-d]
 proc fatPaths(mu: int, c: Fat7lCoefs): seq[GaugePath] =
@@ -67,7 +68,7 @@ proc staples(mu: int, c: GaugeActionCoeffs): seq[GaugePath] =
       result.add path(@[n,m,m,-n,-m], c.rect/3)
       result.add path(@[-m,n,m,m,-n], c.rect/3)
 
-proc devicePaths(paths: seq[GaugePath]): DevicePaths =
+proc devicePaths*(paths: seq[GaugePath]): DevicePaths =
   new result
   for p in paths:
     if p.weight == 0: continue
@@ -144,6 +145,7 @@ proc newGaugeFlowGpu*(g: auto, c: GaugeActionCoeffs): auto =
       w.phase[mu*lo.nSites+i] = (if (sign and 1) == 0: 1'i32 else: -1'i32)
     w.fatPaths1.add devicePaths(firstPaths[mu])
     w.fatPaths2.add devicePaths(secondPaths[mu])
+    w.fatPathsNoNaik.add devicePaths(fatPaths(mu, newHisq(0.0, 0.0).fat7second))
     w.longPaths.add devicePaths(longPaths[mu])
     w.forcePaths.add devicePaths(forcePaths[mu])
   shallow(w.thin)
@@ -154,7 +156,7 @@ proc newGaugeFlowGpu*(g: auto, c: GaugeActionCoeffs): auto =
   w.phase.gpuFlagsIncl {gmCpuWriteOnce}
   result = w
 
-proc evaluatePaths(destination: Field, input: seq[Halo], paths: DevicePaths) =
+proc evaluatePaths*(destination: Field, input: seq[Halo], paths: DevicePaths) =
   var dst = destination
   var u = input
   let hl = input[0].layout
@@ -191,7 +193,7 @@ proc evaluatePaths(destination: Field, input: seq[Halo], paths: DevicePaths) =
         total += weights[p]*product
       dst[s] := total
 
-proc smear*(w: GaugeFlowGpu) =
+proc smear*(w: GaugeFlowGpu; includeNaik = true) =
   ## Construct phased fat/Naik links from unphased thin links entirely on device.
   doAssert not w.closed
   tic("GPU HISQ smearing")
@@ -219,8 +221,14 @@ proc smear*(w: GaugeFlowGpu) =
         dst[s] := value
     w.exchanges[mu].exchange(w.projected[mu])
   for mu in 0..<4:
-    evaluatePaths(w.fat[2*mu], w.projected, w.fatPaths2[mu])
-    evaluatePaths(w.fat[2*mu+1], w.projected, w.longPaths[mu])
+    let fatPaths = if includeNaik: w.fatPaths2[mu] else: w.fatPathsNoNaik[mu]
+    evaluatePaths(w.fat[2*mu], w.projected, fatPaths)
+    if includeNaik:
+      evaluatePaths(w.fat[2*mu+1], w.projected, w.longPaths[mu])
+    else:
+      var longLink = w.fat[2*mu+1]
+      onFlowGpu(n):
+        for i in gpuRange(n): longLink[scalarSite(i)] := 0
   toc("GPU HISQ smearing done")
 
 proc gaugeForce*(w: GaugeFlowGpu) =
@@ -282,6 +290,15 @@ proc downloadGauge*(w: GaugeFlowGpu, destination: auto) =
     w.thin[mu].field.download()
     threads: destination[mu] := w.thin[mu].field
 
+proc downloadLinks*(w: GaugeFlowGpu; fat, longLinks: auto) =
+  ## The caller's measurement fields are host fields, phased exactly as newStag3.
+  for mu in 0..<4:
+    w.fat[2*mu].download()
+    w.fat[2*mu+1].download()
+    threads:
+      fat[mu] := w.fat[2*mu]
+      longLinks[mu] := w.fat[2*mu+1]
+
 proc free*(p: DevicePaths) =
   if p.steps.len > 0: freeGpuMem(unsafeAddr p.steps[0])
   if p.lengths.len > 0: freeGpuMem(unsafeAddr p.lengths[0])
@@ -297,7 +314,7 @@ proc free*(w: GaugeFlowGpu) =
   for collection in [w.fat,w.force,w.momentum,w.first]:
     for f in collection: freeGpuMem(addr f[0])
   freeGpuMem(addr w.phase[0])
-  for collection in [w.fatPaths1,w.fatPaths2,w.longPaths,w.forcePaths]:
+  for collection in [w.fatPaths1,w.fatPaths2,w.longPaths,w.forcePaths,w.fatPathsNoNaik]:
     for p in collection: p.free()
   freeGpuMem(w.thin[0].layout)
   w.closed = true

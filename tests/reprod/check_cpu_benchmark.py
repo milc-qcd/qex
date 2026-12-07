@@ -140,6 +140,8 @@ def validate_timing(timing, manifest, spec, plan):
     phases = timing["phases"]
     require(set(phases) == CPU_PHASES | GPU_PHASES | {"other"}, "phase names")
     counts = timing_counts(manifest, spec, plan["solver"])
+    if timing.get("measurement_backend", "cpu") == "gpu":
+        counts["flow_setup"] = 4*manifest["flow_intervals"]+2
     counts["total"] = 1
     for name, entry in {**phases, "total": timing["total"]}.items():
         a, b, c = [entry[f"rank_{stat}_seconds"] for stat in ["min", "mean", "max"]]

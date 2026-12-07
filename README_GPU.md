@@ -7,8 +7,10 @@ Both targets use the same physics code and the `hisqflow` application.
 The GPU performs gauge force/update, HISQ link smearing, the directional
 fermion-flow Laplacian, Runge–Kutta vector updates, and halo packing. Gauge
 fields, sources, and stage workspaces remain on the device between stages.
-**The HISQ inversion defaults to CPU; measurements and configuration I/O run
-on CPU.** An optional CUDA QUDA solver can be compiled and selected with
+**The HISQ inversion defaults to CPU.** Gauge observables (`loops=1`) and
+measurement HISQ links now default to the device; contractions and configuration
+I/O remain on CPU. Use `--measurements=cpu` to select the original host path.
+See [device measurement details and validation](docs/GPU_MEASUREMENTS.md). An optional CUDA QUDA solver can be compiled and selected with
 `--solver=quda`; see [QUDA build and validation](docs/QUDA_SOLVER.md). Its
 hardware validation is pending; the validated flow-only builds remain available.
 The implementation uses double precision, SU(3), zero fermion-flow mass, and

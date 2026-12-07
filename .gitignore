@@ -16,3 +16,6 @@ nimcache/
 
 # Pinned QUDA source, CUDA builds, and local installation
 /deps-quda/
+
+# Local measurement-port validation binaries
+/build-measurements/

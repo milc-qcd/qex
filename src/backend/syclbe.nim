@@ -330,6 +330,11 @@ proc newGpuSum*[T](ns: int): GpuSum[T] =
   #result.count.gpuMemset(0, sizeof(result.count[]))
   q.memset(result.count, 0, sizeof(result.count[]))
   #result.stats.gpuMalloc()  # nthreads, ngroups
+proc freeGpuSum*[T](x: var GpuSum[T]) =
+  if x.partial != nil: gpuFree(x.partial)
+  if x.val != nil: gpuFree(x.val)
+  if x.count != nil: gpuFree(x.count)
+  x = default(typeof(x))
 template value*(x: GpuSum): auto =
   #var s: array[3,int]
   #gpuMemCpyToCpu(addr s, x.stats, sizeof(x.stats[]))

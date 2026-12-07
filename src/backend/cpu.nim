@@ -136,6 +136,8 @@ type GpuSum*[T] = object
     val: T
 proc newGpuSum*[T](n: int): GpuSum[T] =
   discard
+proc freeGpuSum*[T](x: var GpuSum[T]) =
+  x = default(typeof(x))
 template value*(x: GpuSum): auto = x.val
 template toGpu*(x: GpuSum): auto = addr x
 template getGpu*(x: GpuSum, g: ptr GpuSum): auto = g[]

@@ -6,7 +6,7 @@ import hisqflowgpu, gaugeflowgpu
 export hisqflowgpu, gaugeflowgpu
 
 type CoupledFlowGpu*[G,S,F] = ref object
-  gauge: G
+  gauge*: G
   stencil: S
   phi, stage1, delta0, delta1, work: seq[F]
   closed: bool

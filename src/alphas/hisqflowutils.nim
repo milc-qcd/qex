@@ -5,8 +5,10 @@ import gauge/[gaugeUtils, hisqsmear]
 import physics/[stagSolve]
 import json, sequtils, strutils
 when defined(hisqFlowGpu):
-  import flowstepgpu
-  export flowstepgpu
+  import flowstepgpu, gaugemeasuregpu
+  export flowstepgpu, gaugemeasuregpu
+
+var useGpuMeasurements* = defined(hisqFlowGpu)
 
 proc rephase[U](u: seq[U]) =
   threads:
@@ -328,6 +330,13 @@ template staggeredFlowImpl(
               sources.add phi0[color][srct][corner][mass]
       let flowGpu = newCoupledFlowGpu(g, sources, gc)
       defer: flowGpu.free()
+      let measurementGauge {.inject.} = flowGpu.gauge
+      var gaugeObserver {.inject.}: typeof(newGaugeMeasurementsGpu(measurementGauge))
+      if useGpuMeasurements:
+        flowTimed(ftFlowSetup): gaugeObserver = newGaugeMeasurementsGpu(measurementGauge)
+      defer:
+        if gaugeObserver != nil:
+          flowTimed(ftFlowSetup): gaugeObserver.free()
       var stepNumber = 1
       while true:
         flowGpu.step(eps)
@@ -384,7 +393,13 @@ template staggeredFlow*(u: auto; phi: auto; M: seq[float]; info: JsonNode;
       let (dtau, tmax) = flowTimeInfo
       gc.staggeredFlow(u, phi, dtau, M):
         tau = flowTime + lastMaxFlt
-        measurements = u.flowMeasurements(loops, tau)
+        when declared(gaugeObserver):
+          if useGpuMeasurements:
+            flowTimed(ftGaugeMeasurements): measurements = gaugeObserver.measure(tau,loops)
+          else:
+            measurements = u.flowMeasurements(loops,tau)
+        else:
+          measurements = u.flowMeasurements(loops,tau)
         body
         if tau >= tmax: break
       lastMaxFlt = tmax

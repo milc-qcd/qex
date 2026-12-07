@@ -358,7 +358,16 @@ for hit in 0..<sourceCount:
 let sourceRecord = if corrFile != "__NOOUTPUT__": corrFile & ".source.json"
                    else: "source_" & flowname & "_" & cfg & ".json"
 let fieldsPerTime = if sourceMode == "random-wall": 1 else: 3
+let measurementBackend = if cmd.hasKey("measurements"): cmd["measurements"].getStr()
+                         else: (if defined(hisqFlowGpu): "gpu" else: "cpu")
+if measurementBackend notin ["cpu","gpu"]:
+  qexError "--measurements must be cpu or gpu"
+when not defined(hisqFlowGpu):
+  if measurementBackend == "gpu": qexError "GPU measurements require the GPU-flow build"
+useGpuMeasurements = measurementBackend == "gpu"
+
 var sourceMetadata = %* {
+  "measurement-backend": measurementBackend,
   "source-kind": sourceMode,
   "seed": sourceSeed,
   "source-count": sourceCount,
@@ -695,25 +704,47 @@ template runSpectrumAndFlow(colors: static[int]) =
     qexGC("after HISQ Dirac inversion")
     u.rephase() #phase out
 
+    when defined(hisqFlowGpu):
+      var initialMeasurementGauge: typeof(newGaugeFlowGpu(u,GaugeActionCoeffs(plaq:1.0)))
+      var initialGaugeObserver: typeof(newGaugeMeasurementsGpu(initialMeasurementGauge))
+      if useGpuMeasurements:
+        flowTimed(ftFlowSetup):
+          initialMeasurementGauge = newGaugeFlowGpu(u,GaugeActionCoeffs(plaq:1.0))
+          initialGaugeObserver = newGaugeMeasurementsGpu(initialMeasurementGauge)
     var gfobsJSON = newJObject()
     if gfobsFile != "__NOOUTPUT__":
       for flow, flowin in flowInfo:
         let loops = if flowin.hasKey("loops"): flowin["loops"].getInt() else: 1
-        gfobsJSON["0.00"] = u.flowMeasurements(loops, 0)
+        when defined(hisqFlowGpu):
+          if useGpuMeasurements:
+            flowTimed(ftGaugeMeasurements): gfobsJSON["0.00"] = initialGaugeObserver.measure(0,loops)
+          else:
+            gfobsJSON["0.00"] = u.flowMeasurements(loops,0)
+        else:
+          gfobsJSON["0.00"] = u.flowMeasurements(loops,0)
         break
     var corrJSON = newJObject()
     var sourceCorrJSON = newSeq[JsonNode](sourceCount)
     for hit in 0..<sourceCount: sourceCorrJSON[hit] = newJObject()
 
-    template measureSources(tauStr: string) =
+    template measureSources(tauStr: string; deviceGauge: untyped) =
       block:
         # Smear the shared gauge once per measurement, not once per source.
         let contractionLinksStart = flowTimerStart()
         var fu = lo.newGauge()
         var ful = lo.newGauge()
-        u.rephase()
-        discard hisq.smearGetForce(u, fu, ful)
-        u.rephase()
+        when defined(hisqFlowGpu):
+          if useGpuMeasurements:
+            deviceGauge.smear()
+            deviceGauge.downloadLinks(fu,ful)
+          else:
+            u.rephase()
+            discard hisq.smearGetForce(u,fu,ful)
+            u.rephase()
+        else:
+          u.rephase()
+          discard hisq.smearGetForce(u,fu,ful)
+          u.rephase()
         flowTimerStop(ftHisqLinksContractions, contractionLinksStart)
         let contractionStart = flowTimerStart()
         for hit in 0..<sourceCount:
@@ -731,9 +762,18 @@ template runSpectrumAndFlow(colors: static[int]) =
           let contractionLinksStart = flowTimerStart()
           var fu2 = lo.newGauge()
           var ful2 = lo.newGauge()
-          u.rephase()
-          discard hisq2.smearGetForce(u, fu2, ful2)
-          u.rephase()
+          when defined(hisqFlowGpu):
+            if useGpuMeasurements:
+              deviceGauge.smear(false)
+              deviceGauge.downloadLinks(fu2,ful2)
+            else:
+              u.rephase()
+              discard hisq2.smearGetForce(u,fu2,ful2)
+              u.rephase()
+          else:
+            u.rephase()
+            discard hisq2.smearGetForce(u,fu2,ful2)
+            u.rephase()
           flowTimerStop(ftHisqLinksContractions, contractionLinksStart)
           let contractionStart = flowTimerStart()
           for hit in 0..<sourceCount:
@@ -754,7 +794,14 @@ template runSpectrumAndFlow(colors: static[int]) =
       flowTimerStop(ftContractions, averagingStart)
       qexGC("after wall measurements at tau=" & tauStr)
 
-    if corrFile != "__NOOUTPUT__": measureSources("0.00")
+    if corrFile != "__NOOUTPUT__":
+      when defined(hisqFlowGpu): measureSources("0.00",initialMeasurementGauge)
+      else: measureSources("0.00",nil)
+    when defined(hisqFlowGpu):
+      if initialMeasurementGauge != nil:
+        flowTimed(ftFlowSetup):
+          initialGaugeObserver.free()
+          initialMeasurementGauge.free()
     for flow in flowInfo.keys():
       flowInfo[flow]["filename"] = %* (flow & "_" & cfg & ".log")
     let flowMass = newSeq[float](mass.len)
@@ -763,7 +810,8 @@ template runSpectrumAndFlow(colors: static[int]) =
       let tauStr = formatFloat(tau, ffDecimal, 2)
       if gfobsFile != "__NOOUTPUT__": gfobsJSON[tauStr] = measurements
       if corrFile != "__NOOUTPUT__" and abs(tau.round(1) - tau) < 1e-10:
-        measureSources(tauStr)
+        when declared(measurementGauge): measureSources(tauStr,measurementGauge)
+        else: measureSources(tauStr,nil)
 
     let outputStart = flowTimerStart()
     if myRank == 0:
@@ -787,6 +835,7 @@ else:
 
 let timingReport = flowTimingReport()
 timingReport["configuration"] = %cfg
+timingReport["measurement_backend"] = %measurementBackend
 timingReport["source_mode"] = %sourceMode
 timingReport["source_count"] = %sourceCount
 timingReport["solution_fields"] = %(sourceCount * fieldsPerTime)
