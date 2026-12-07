@@ -114,7 +114,8 @@ proc measurePolyakovGpu(w: GaugeMeasurementsGpu; mu: int): array[2,float] =
     comm.waitRecvs(1)
     comm.waitSends(1)
     incoming.gpuFlagsExcl {gmCpuRead,gmGpuWrite,gmCpuWrite}
-    incoming.gpuFlagsIncl {gmCpuWriteOnce}
+    # The buffers swap roles: a former output-only buffer must allow uploads.
+    incoming.gpuFlagsIncl {gmCpuWriteOnce,gmGpuRead}
     onFlowGpu(count):
       for i in gpuRange(count):
         let next = product[i]*incoming[i]
