@@ -40,6 +40,12 @@ outside it. The production harness records launcher elapsed time separately.
 
 ## Validation
 
+Build and run `check_gpu_sum` on the target backend before the physics test.
+It checks two- and five-component sums against exact formulas, with repeated
+reductions and several workload sizes. The SYCL reduction must shuffle each
+array component: passing a Nim array directly to `shift_group_left` produces
+a C pointer shuffle and incorrect totals.
+
 Build `check_gaugemeasure_gpu` with `scripts/build-hisq-sycl.sh CPU` and `SYCL`.
 Run it on one rank, two ranks, and four ranks along a single lattice direction:
 

@@ -211,13 +211,19 @@ template onGpu*(n,b,body: untyped) =
   finalize()
 
 proc subgroupSum*[T](x: T): T =  # only thread 0 gets result
-  result = x
-  let sg = getSubgroup()
-  let n = sg.size()
-  var offset = n div 2
-  while offset >= 1:
-    result += sg.shift_left(result, offset)
-    offset = offset div 2
+  when T is array:
+    # Nim arrays become C arrays. Passing one to shift_group_left decays it
+    # to a pointer and shuffles private-memory addresses instead of values.
+    for i in 0..<x.len:
+      result[i] = subgroupSum(x[i])
+  else:
+    result = x
+    let sg = getSubgroup()
+    let n = sg.size()
+    var offset = n div 2
+    while offset >= 1:
+      result += sg.shift_left(result, offset)
+      offset = offset div 2
 
 template `:=`*(r: LocalPtr[SomeNumber], x: SomeNumber) =
   {.emit:["*",r," = ", x, ";"].}
