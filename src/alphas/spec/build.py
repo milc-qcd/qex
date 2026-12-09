@@ -100,7 +100,7 @@ def configure_options(qmp, qio, mpicxx):
 
 def configure(nim, options):
     BUILD.mkdir(parents=True, exist_ok=True)
-    (BUILD.parent / ".gitignore").write_text("*\n")
+    (BUILD / ".gitignore").write_text("*\n")
     stamp = BUILD / "configure-options.json"
     record = {"qex": str(QEX), "nim": nim, "options": options, "env": gpu_env()}
     if (BUILD / "qexconfig.nims").exists() and stamp.exists() and json.loads(stamp.read_text()) == record:

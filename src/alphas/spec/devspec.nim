@@ -686,7 +686,7 @@ proc lowProps*(cc: Contractor; lm: LowModes; lw: LowWalls; mass: float64; t0, c:
     k0 += nb
 
 proc solvedProps*(cc: Contractor; solver: Solver; be, bo: DevArray[float64]; c, t0: int; tol: float64;
-                  exact: bool; guess = false; stats: var SolveStats) =
+                  guess: bool; stats: var SolveStats) =
   ## cc.props = solutions for the corner walls of colour c at t0 (be, bo: nCorner slots of work
   ## space); with guess, starting from the current cc.props.
   let ctx = cc.ctx
@@ -695,7 +695,7 @@ proc solvedProps*(cc: Contractor; solver: Solver; be, bo: DevArray[float64]; c, 
     let nb = min(batch, nCorner - k0)
     let off = ctx.slots(k0, nb)
     cc.wallSources(be, bo, off, k0, nb, c, t0)
-    let st = solver.solve(nb, be, bo, cc.props.e, cc.props.o, off, off, tol, exact, guess)
+    let st = solver.solve(nb, be, bo, cc.props.e, cc.props.o, off, off, tol, guess)
     stats.iterations.add st.iterations
     stats.relres.add st.relres
     stats.reliable += st.reliable
@@ -729,7 +729,7 @@ proc condensate*(cc: Contractor; solver: Solver; lm: LowModes; nNoise: int; seed
       coef.toDevice(c)
       zgemm(false, false, n, nb, lm.nev, (-1.0, 0.0), lm.vec.p, n, coef.p, lm.nev, (1.0, 0.0), be.p, n)
       coef.free
-    let st = solver.solve(nb, be, bo, cc.props.e, cc.props.o, off, off, tol, true)
+    let st = solver.solve(nb, be, bo, cc.props.e, cc.props.o, off, off, tol)
     stats.iterations.add st.iterations
     stats.relres.add st.relres
     stats.reliable += st.reliable

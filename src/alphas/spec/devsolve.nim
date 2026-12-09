@@ -9,12 +9,14 @@
 ## Up to `batch` right-hand sides go through each kernel together (each link read serves all of
 ## them); each right-hand side has its own CG coefficients and stops on its own residual.
 ##
-## Precision. solveExact runs CG in float32 with reliable updates (Sleijpen and van der Vorst):
+## Precision. Every solve runs CG in float32 with reliable updates (Sleijpen and van der Vorst):
 ## the float32 iterate is folded into the float64 solution, and the float32 residual replaced by
 ## the true float64 residual, whenever the float32 residual has fallen by `delta` since the last
-## update and at the end; the result meets the tolerance in float64. solveSloppy runs CG in float32
-## alone to a loose tolerance (the sloppy solves of all-mode averaging; their bias is removed by the
-## exact solves on a subset of the sources).
+## update and at the end, so the result meets its tolerance in float64. Sloppy and exact solves
+## differ only in the tolerance (the sloppy ones of all-mode averaging have their bias removed by the
+## exact ones on a subset of the sources). The updates matter for the sloppy solves too: the stopping
+## rule |r_A| <= tol m |b| asks for |r_A| / |b| = 1e-7 at tol = 1e-4 and m = 0.001, below what a float32
+## residual tracks, and the recursive float32 residual alone then drifts far from the true one.
 ##
 ## Deflation. Given the lowest eigenpairs (v_k, lambda_k^2) of H = -D_eo D_oe (deveigen.nim), the
 ## initial guess is x_e0 = sum_k v_k (v_k^H rhs) / (m^2 + lambda_k^2): exact on the eigenspace, so
@@ -289,8 +291,8 @@ proc deflate*(s: Solver; nb: int) =
 
 # ----------------------------------------------------------------------------- even-site solves
 
-proc cg32(s: Solver; nb: int; r2stop: seq[float64]; exact: bool; stats: var SolveStats) =
-  ## float32 CG on A from xh (rh, rhs set), with reliable updates into xh when exact.
+proc cg32(s: Solver; nb: int; r2stop: seq[float64]; stats: var SolveStats) =
+  ## float32 CG on A from xh (rh, rhs set), with reliable updates into xh.
   let ctx = s.ctx
   let o = ctx.slotOffsets
   var rr = s.residualA(nb)
@@ -318,7 +320,7 @@ proc cg32(s: Solver; nb: int; r2stop: seq[float64]; exact: bool; stats: var Solv
     var conv = newSeq[bool](nb)
     for b in 0..<nb:
       conv[b] = rrNew[b] <= r2stop[b]
-      if exact and not done[b] and (conv[b] or rrNew[b] < s.delta*s.delta*rrMax[b]): update = true
+      if not done[b] and (conv[b] or rrNew[b] < s.delta*s.delta*rrMax[b]): update = true
     if update:
       # fold the float32 iterate into the float64 solution, replace the residual by the true one
       ctx.addConvert(nb, s.xh, o, s.xl, o)
@@ -337,24 +339,25 @@ proc cg32(s: Solver; nb: int; r2stop: seq[float64]; exact: bool; stats: var Solv
     else:
       var beta: array[batch, float32]
       for b in 0..<nb:
-        if not done[b]:
-          if not exact and conv[b]: done[b] = true
-          else: beta[b] = float32(rrNew[b]/rrPrev[b])
+        if not done[b]: beta[b] = float32(rrNew[b]/rrPrev[b])
         rr[b] = rrNew[b]
       ctx.xpay(nb, s.rl, o, s.pl, o, beta)
-  if not exact:
-    ctx.addConvert(nb, s.xh, o, s.xl, o)
+  var unfinished = false
   for b in 0..<nb:
-    if not done[b] and exact:
+    if not done[b]:
+      unfinished = true
       echo "WARNING: CG reached ", s.maxIterations, " iterations without converging (rhs ", b, ")"
+  if unfinished:
+    # stopped by the iteration limit: keep the float32 progress since the last update
+    ctx.addConvert(nb, s.xh, o, s.xl, o)
 
 # ----------------------------------------------------------------------------- full solves
 
 proc solve*(s: Solver; nb: int; be, bo, xe, xo: DevArray[float64]; boff, xoff: array[batch, int];
-            tol: float64; exact: bool; guess = false): SolveStats =
+            tol: float64; guess = false): SolveStats =
   ## (m + D) x = b for the nb sources at boff of (be, bo), solutions to xoff of (xe, xo), to the
-  ## relative residual tol: exact (float32 CG with float64 reliable updates, tol met in float64) or
-  ## sloppy (float32 CG to tol). The initial guess is the even part of the given x with guess,
+  ## relative residual tol (float32 CG with float64 reliable updates, tol met in float64). The
+  ## initial guess is the even part of the given x with guess,
   ## otherwise the deflated one (zero without low modes).
   let t0 = epochTime()
   let ctx = s.ctx
@@ -370,7 +373,7 @@ proc solve*(s: Solver; nb: int; be, bo, xe, xo: DevArray[float64]; boff, xoff: a
   for b in 0..<nb: r2stop[b] = tol*tol*m*m*(b2e[b] + b2o[b])
   if guess: ctx.convert(nb, s.xh, o, xe, xoff)
   else: s.deflate(nb)
-  s.cg32(nb, r2stop, exact, result)
+  s.cg32(nb, r2stop, result)
   # x_e, x_o = (b_o - D_oe x_e) / m
   ctx.convert(nb, xe, xoff, s.xh, o)
   s.op64.apply(1, -1.0/m, s.xh, o, nb, xo, xoff, bo, boff, 1.0/m, DevArray[float64](), o, 0.0, 0)

@@ -517,10 +517,10 @@ when gpuBackend != "":
           var accE = cc.newAccum(t0)
           for c in 0..<devNc:
             if nS > 0:
-              cc.solvedProps(solver, wbe, wbo, c, t0, sloppyTol, false, false, stS)
+              cc.solvedProps(solver, wbe, wbo, c, t0, sloppyTol, false, stS)
               cc.contractColour(accS, c)
             if isE:
-              cc.solvedProps(solver, wbe, wbo, c, t0, exactTol, true, nS > 0, stE)
+              cc.solvedProps(solver, wbe, wbo, c, t0, exactTol, nS > 0, stE)
               cc.contractColour(accE, c, 1)
           if nS > 0:
             cc.finish(accS)

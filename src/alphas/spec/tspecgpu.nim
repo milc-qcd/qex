@@ -142,12 +142,12 @@ block:
     threads: xq[k] := 0
     stag.solve(xq[k], srcs[k], mass, sp)
 
-proc solveAll(tol: float; exact: bool; xe, xo: DevArray[float64]): SolveStats =
+proc solveAll(tol: float; xe, xo: DevArray[float64]; s = solver): SolveStats =
   var k0 = 0
   while k0 < nsrc:
     let nb = min(batch, nsrc - k0)
     let off = ctx.slots(k0, nb)
-    let st = solver.solve(nb, be, bo, xe, xo, off, off, tol, exact)
+    let st = s.solve(nb, be, bo, xe, xo, off, off, tol)
     result.iterations.add st.iterations
     result.relres.add st.relres
     result.reliable += st.reliable
@@ -171,14 +171,21 @@ proc compareQex(xe, xo: DevArray[float64]): float =
 block:
   let xe = newVecs[float64](ctx, nsrc)
   let xo = newVecs[float64](ctx, nsrc)
-  let st = solveAll(1e-10, true, xe, xo)
+  let st = solveAll(1e-10, xe, xo)
   echo "exact solves: iterations ", st.iterations, ", reliable updates ", st.reliable, ", relres ", st.relres,
     ", ", st.seconds.formatFloat(ffDecimal, 3), " s"
   report("exact solve: max true relative residual (target 1e-10)", max(st.relres), 1e-10)
   report("exact solve: |x (GPU) - x (QEX)| / |x|", compareQex(xe, xo), 1e-8)
-  let sl = solveAll(1e-4, false, xe, xo)
+  let sl = solveAll(1e-4, xe, xo)
   echo "sloppy solves: iterations ", sl.iterations, ", relres ", sl.relres
-  report("sloppy solve: max true relative residual (target 1e-4)", max(sl.relres), 2e-4)
+  report("sloppy solve: max true relative residual (target 1e-4)", max(sl.relres), 1e-4)
+  # at a small mass the stopping rule asks for a reduced residual below float32 precision
+  block:
+    let light = newSolver(ctx, op64, op32, 1e-3)
+    let sm = solveAll(1e-4, xe, xo, light)
+    echo "sloppy solves at m = 1e-3: iterations ", sm.iterations, ", reliable updates ", sm.reliable, ", relres ", sm.relres
+    report("sloppy solve at m = 1e-3: max true relative residual (target 1e-4)", max(sm.relres), 1e-4)
+    light.free
 
 # ----------------------------------------------------------------------------- eigensolver, deflation
 
@@ -232,7 +239,7 @@ block:
   solver.lm = lm
   let xe = newVecs[float64](ctx, nsrc)
   let xo = newVecs[float64](ctx, nsrc)
-  let st = solveAll(1e-10, true, xe, xo)
+  let st = solveAll(1e-10, xe, xo)
   echo "deflated exact solves: iterations ", st.iterations, ", relres ", st.relres
   report("deflated exact solve: max true relative residual", max(st.relres), 1e-10)
   report("deflated exact solve: |x (GPU) - x (QEX)| / |x|", compareQex(xe, xo), 1e-8)
@@ -253,7 +260,7 @@ block:
   var props: array[devNc, array[nCorner, typeof(lo.ColorVector())]]
   var st: SolveStats
   for c in 0..<devNc:
-    cc.solvedProps(solver, wbe, wbo, c, t0, 1e-12, true, false, st)
+    cc.solvedProps(solver, wbe, wbo, c, t0, 1e-12, false, st)
     for f in 0..<nCorner:
       props[c][f] = lo.ColorVector()
       ctx.downloadVector(cc.props.e, cc.props.o, f, props[c][f])
