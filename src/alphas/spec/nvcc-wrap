@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# nvcc behind a GCC-style command line, as Nim and the MPI wrapper (OMPI_CXX / MPICH_CXX) write it.
+# Compiles C++ sources as CUDA (-x cu) for $PF_GPU_ARCH (default sm_80) unless the command line
+# names a language itself, and hands options nvcc does not know to the host compiler
+# ($CUDA_HOST_CXX, default g++) through -Xcompiler, or to the linker through -Xlinker.
+set -euo pipefail
+nvcc=${NVCC:-nvcc}
+host=${CUDA_HOST_CXX:-g++}
+arch=${PF_GPU_ARCH:-sm_80}
+
+if (($# == 1)) && [[ $1 == --version || $1 == -v ]]; then
+  exec "$nvcc" --version
+fi
+# A source read from stdin ("-", as QEX's compiler probe does): nvcc cannot read stdin, and the
+# probe asks about the host compiler, so the host compiler answers.
+for a in "$@"; do
+  if [[ $a == - ]]; then exec "$host" "$@"; fi
+done
+
+args=(-ccbin "$host" -arch "$arch" --expt-relaxed-constexpr -Xcudafe --display_error_number
+      --diag-suppress=177,550,1650,20011,20012,20014)
+host_opts=()
+compile=0
+lang=0
+while (($# > 0)); do
+  a=$1; shift
+  case "$a" in
+    -c|-E|-S|-M|-MM|-shared|-g|-O*|-D*|-U*|-I?*|-L?*|-l?*|-Xcompiler|-Xlinker)
+      [[ $a == -c ]] && compile=1
+      args+=("$a")
+      if [[ $a == -Xcompiler || $a == -Xlinker ]]; then args+=("$1"); shift; fi ;;
+    -o|-I|-L|-isystem|-include|-MF|-MT)
+      args+=("$a" "$1"); shift ;;
+    -x)
+      lang=1; args+=(-x "$1"); shift ;;
+    -std=gnu++*)
+      args+=("-std=c++${a#-std=gnu++}") ;;
+    -std=*)
+      args+=("$a") ;;
+    -Wl,*)
+      IFS=, read -r -a parts <<< "${a#-Wl,}"
+      for p in "${parts[@]}"; do args+=(-Xlinker "$p"); done ;;
+    -*)
+      host_opts+=("$a") ;;
+    *)
+      args+=("$a") ;;
+  esac
+done
+if ((compile && !lang)); then args=(-x cu "${args[@]}"); fi
+if ((${#host_opts[@]} > 0)); then
+  joined=$(IFS=,; echo "${host_opts[*]}")
+  args+=(-Xcompiler "$joined")
+fi
+exec "$nvcc" "${args[@]}"
