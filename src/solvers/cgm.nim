@@ -63,6 +63,13 @@ proc newCgmState*[T](
   result.b = b
   result.r = newOneOf(b)
   result.Ap = newOneOf(b)
+  # Zero the work vectors on all sites: solve updates them on sp.subset only,
+  # but also forms full-lattice quantities (r.norm2, p := r + beta*p)
+  let (r, Ap, ps) = (result.r, result.Ap, result.ps)
+  threads:
+    r := 0
+    Ap := 0
+    for p in ps: p := 0
 
 # Multi-shift CG solver (arXiv:9612014,1607.03992v2)
 proc solve*[V,T](

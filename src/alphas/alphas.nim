@@ -6,9 +6,21 @@
 ## Details:
 ## This is a copy of examples/AlphasHMC_h.nim with added utilities for alphas
 ## 
-## HISQ HMC with Hasenbusch preconditioning. Note that this specific code
-## does not come with support for rooting. Additionally, the tadpole 
-## factor is set to unity, so that the gauge action is plaquette + rectangle. 
+## HISQ HMC with a chain of Hasenbusch masses and n-th root (RHMC)
+## pseudofermions. Note that this specific code does not root the
+## determinant to fewer flavors. Additionally, the tadpole
+## factor is set to unity, so that the gauge action is plaquette + rectangle.
+##
+## Fermion determinant: with A(m) = D(m) D(m)^dagger on even sites and a
+## chain of masses m = m_0 < m_1 < ... < m_N,
+##   det A(m_0) = det A(m_N) * prod_k det[A(m_k)/A(m_{k+1})].
+## Each factor X can be split into n equal roots, det X = (det X^(1/n))^n,
+## with one pseudofermion per root. Factors with n = 1 are evaluated exactly
+## (CG); factors with n > 1 use best rational approximations in relative
+## error (rational/rationalMinimax.nim) applied with a multi-shift CG. Each
+## factor sits on one time scale of a nested integrator. See "fermionLevels"
+## for the JSON input; the older "hasenbusch-mass" input still works and
+## gives the chain (m, hasenbusch-mass) with n = 1 on one time scale.
 ## Due to the way in which the plaquette and rectangle coefficients are set,
 ## the bare gauge coupling automatically inherits the MILC convention of
 ## beta = 10/g_0^2, as opposed to the conventional beta = 6/g_0^2. 
@@ -28,6 +40,9 @@ import gauge
 import gauge/[gaugeUtils]
 import algorithms/[integrator]
 import physics/[qcdTypes, stagSolve]
+import solvers/[cgm]
+from rational/rationalMinimax import TargetFunction, Approximation, MinimaxError,
+  minimax, minimaxForTolerance
 
 when defined(AlphasHYP):
   import alphashyp
@@ -38,7 +53,7 @@ import extra/[alphasproject, alphasrng, alphasnorm]
 
 import mdevolve
 
-import times, macros, json, parseopt, sequtils
+import times, macros, json, parseopt, sequtils, algorithm
 import strformat, strutils, streams, os, osproc, math
 
 export integrator
@@ -78,6 +93,13 @@ const
 
 const # ignored in Grid build; set to 1e-8 internally
   DefaultForceCutoff* = 1e-20
+
+const # rational (RHMC) defaults; see "fermionLevels"
+  DefaultSpectralBound* = 8.0 # bound on the largest eigenvalue of A(0)
+  DefaultPowerIterations* = 20
+  DefaultMDTolerance* = 1e-7
+  DefaultActionTolerance* = 1e-12
+  DefaultMaxRationalDegree* = 64
 
 let
   defUnitProj = CayleyHamilton
@@ -162,6 +184,37 @@ type
     milc: MilcRngv6
 
 type
+  MDLevel* = object
+    ## One time scale of the nested integrator
+    integrator*: string
+    steps*: int
+
+  RationalFunction* = object
+    ## r(y) = constant + sum_k residues[k]/(y + shifts[k]) on [lower, upper]
+    constant*: float
+    residues*, shifts*: seq[float]
+    lower*, upper*: float
+    auditError*: float    ## max relative error of r on a dense grid
+    levelledError*: float ## lower bound on the best possible relative error
+
+  DeterminantFactor*[F] = object
+    ## det[A(light)/A(heavy)] if ratio, else det A(light), as the product of
+    ## `pseudofermions` equal roots with one pseudofermion field per root
+    light*, heavy*: float
+    ratio*: bool
+    pseudofermions*: int
+    level*: int     ## index into AlphasHMC.levels; 0 is the outermost level
+    rational*: bool ## pseudofermions > 1: rational approximations below
+    phi*: seq[F]
+    heatbath*, action*, force*: RationalFunction
+
+  FactorSpec = object
+    masses: seq[float]
+    pseudofermions: int
+    level: int
+    settings: JsonNode
+
+type
   AlphasHMCRoot[U] {.inheritable.} = object of RootObj
     tau: float
     hi,hf: float
@@ -172,15 +225,19 @@ type
     prng: ParallelRNG
     p,f: seq[U]
   AlphasHMC*[U,F,F0] = ref object of AlphasHMCRoot[U]
-    beta,mass,hmass: float
+    beta,mass: float
     bcs: string
     u,u0: seq[U]
     su: seq[U]
     when defined(AlphasHYP): discard
-    else: 
+    else:
       sul: seq[U]
-    phi,hphi: F
-    psi,hpsi: F
+    factors*: seq[DeterminantFactor[F]]
+    levels*: seq[MDLevel]
+    gaugeLevel*: MDLevel
+    spectralBound*: float
+    powerIterations*: int
+    forceMonitor*: bool
     gc: GaugeActionCoeffs
     stag: Staggered[U,F0]
     when defined(AlphasHYP):
@@ -376,6 +433,233 @@ proc readParallelRNG*(self: var AlphasHMC; fn: string) =
 proc setIntegrator(info: JsonNode; field: string): IntegratorProc =
   result = toIntegratorProc(info[field]["integrator"].getStr())
 
+#[ Hasenbusch chain, time scales and rational approximations ]#
+
+proc lookup(nodes: openArray[JsonNode]; key: string): JsonNode =
+  for node in nodes:
+    if (not node.isNil) and node.kind == JObject and node.hasKey(key):
+      return node[key]
+  return nil
+
+proc sameMass(a, b: float): bool = abs(a - b) <= 1e-12*max(abs(a), abs(b))
+
+proc factorName(masses: seq[float]): string =
+  case masses.len
+    of 1: result = &"det A({masses[0]})"
+    else: result = &"det[A({masses[0]})/A({masses[1]})]"
+
+proc fermionLevels*(info: JsonNode): tuple[levels: seq[MDLevel]; factors: seq[FactorSpec]] =
+  ## Brief: time scales and determinant factors from the JSON input
+  ## Details:
+  ## New input: "fermion" -> "levels", outermost level first. Each level has
+  ## "integrator", "steps" and "factors"; each factor has "masses" (one mass
+  ## for det A(m), two masses [lighter, heavier] for a Hasenbusch ratio) and
+  ## optionally "pseudofermions" (the number n of equal roots; default 1).
+  ## The steps of level 0 are per trajectory; the steps of every other level,
+  ## and of "gauge", are per update of the enclosing level. The factors must
+  ## form one chain from "action" -> "mass" to a single-mass factor:
+  ##   "fermion": {"levels": [
+  ##     {"integrator": "2MN", "steps": 8,
+  ##      "factors": [{"masses": [0.005, 0.05], "pseudofermions": 2}]},
+  ##     {"integrator": "2MN", "steps": 2,
+  ##      "factors": [{"masses": [0.05, 0.4]}, {"masses": [0.4]}]}]}
+  ## Rational settings for n > 1, in "fermion" -> "rational" (defaults for all
+  ## factors) or in a factor (that factor only):
+  ##   "spectral-bound": upper bound on the eigenvalues of A(0) (rational only)
+  ##   "power-iterations": power-method check of that bound each trajectory
+  ##                       (rational only; 0 disables)
+  ##   "md-tolerance", "action-tolerance", "heatbath-tolerance": maximum
+  ##     relative errors of the force, action and heatbath approximations
+  ##   "md-degree", "action-degree", "heatbath-degree": fixed degrees instead
+  ##   "max-degree": largest degree tried for a tolerance
+  ## Old input (no "levels"): "action" -> "hasenbusch-mass" (optional) and
+  ## "fermion" -> "integrator"/"steps" give one level with n = 1 factors.
+  let
+    fermion = info["fermion"]
+    action = info["action"]
+    mass = action["mass"].getFloat()
+  if fermion.hasKey("levels"):
+    for j, level in fermion["levels"].getElems():
+      result.levels.add MDLevel(
+        integrator: level["integrator"].getStr(),
+        steps: level["steps"].getInt()
+      )
+      if (not level.hasKey("factors")) or level["factors"].len == 0:
+        qexError &"fermion level {j} has no determinant factors"
+      for factor in level["factors"].getElems():
+        result.factors.add FactorSpec(
+          masses: factor["masses"].getFloatSeq(),
+          pseudofermions: (
+            if factor.hasKey("pseudofermions"): factor["pseudofermions"].getInt()
+            else: 1
+          ),
+          level: j,
+          settings: factor
+        )
+  else:
+    result.levels.add MDLevel(
+      integrator: fermion["integrator"].getStr(),
+      steps: fermion["steps"].getInt()
+    )
+    if action.hasKey("hasenbusch-mass"):
+      let hmass = action["hasenbusch-mass"].getFloat()
+      result.factors.add FactorSpec(masses: @[mass, hmass], pseudofermions: 1)
+      result.factors.add FactorSpec(masses: @[hmass], pseudofermions: 1)
+    else: result.factors.add FactorSpec(masses: @[mass], pseudofermions: 1)
+
+  # check that the factors multiply to det A(mass)
+  var
+    singles: seq[float]
+    ratios: seq[seq[float]]
+  for spec in result.factors:
+    if spec.pseudofermions < 1:
+      qexError factorName(spec.masses) & ": pseudofermions must be at least 1"
+    case spec.masses.len
+      of 1: singles.add spec.masses[0]
+      of 2:
+        if not (spec.masses[0] < spec.masses[1]):
+          qexError factorName(spec.masses) & ": masses must be [lighter, heavier]"
+        ratios.add spec.masses
+      else: qexError "a determinant factor has one or two masses"
+  if singles.len != 1: qexError "the chain needs exactly one single-mass factor"
+  ratios.sort(proc(a, b: seq[float]): int = cmp(a[0], b[0]))
+  var top = mass
+  for r in ratios:
+    if not sameMass(r[0], top):
+      qexError &"Hasenbusch chain from mass {mass} is broken at " & factorName(r)
+    top = r[1]
+  if not sameMass(singles[0], top):
+    qexError &"the single-mass factor must be det A({top}), not det A({singles[0]})"
+
+proc broadcastFloats(v: var seq[float]) =
+  ## make every rank use rank 0's values
+  var n = v.len
+  getDefaultComm().broadcast(n.addr, sizeof(n))
+  if n != v.len: v.setLen(n)
+  if n > 0: getDefaultComm().broadcast(v[0].addr, n*sizeof(float))
+
+proc rationalFunction(
+    f: TargetFunction;
+    a, b: float;
+    nodes: openArray[JsonNode];
+    kind: string;
+    defaultTolerance: float
+  ): RationalFunction =
+  let
+    degree = nodes.lookup(kind & "-degree")
+    tolerance = nodes.lookup(kind & "-tolerance")
+    maxDegree = nodes.lookup("max-degree")
+  var approx: Approximation
+  try:
+    if not degree.isNil: approx = minimax(f, a, b, degree.getInt())
+    else:
+      approx = minimaxForTolerance(
+        f, a, b,
+        (if tolerance.isNil: defaultTolerance else: tolerance.getFloat()),
+        (if maxDegree.isNil: DefaultMaxRationalDegree else: maxDegree.getInt())
+      )
+  except MinimaxError as err: qexError kind & " approximation: " & err.msg
+  result = RationalFunction(
+    constant: approx.fractions.constant,
+    residues: approx.fractions.residues,
+    shifts: approx.fractions.shifts,
+    lower: a,
+    upper: b,
+    auditError: approx.auditError,
+    levelledError: approx.levelledError
+  )
+  var c = @[result.constant]
+  c.broadcastFloats()
+  result.constant = c[0]
+  result.residues.broadcastFloats()
+  result.shifts.broadcastFloats()
+  if result.residues.len != result.shifts.len:
+    qexError kind & " approximation: residues and shifts differ in number"
+  for s in result.shifts:
+    if not (a + s > 0.0): qexError kind & &" approximation has a pole at {-s} >= {a}"
+
+proc `$`*(r: RationalFunction): string =
+  result = &"degree {r.residues.len} on [{r.lower:.6g}, {r.upper:.6g}]: "
+  result &= &"max relative error {r.auditError:.3e} "
+  result &= &"(best possible >= {r.levelledError:.3e})\n"
+  result &= &"      constant: {r.constant:.17e}\n"
+  result &= "      residues: " & r.residues.mapIt(&"{it:.17e}").join(" ") & "\n"
+  result &= "      shifts:   " & r.shifts.mapIt(&"{it:.17e}").join(" ")
+
+proc setupFactors[U,F,F0](self: AlphasHMC[U,F,F0]; specs: seq[FactorSpec]; info: JsonNode) =
+  let defaults = case info["fermion"].hasKey("rational")
+    of true: info["fermion"]["rational"]
+    of false: newJObject()
+  let
+    bound = defaults.getOrDefault("spectral-bound")
+    iterations = defaults.getOrDefault("power-iterations")
+  self.spectralBound = (if bound.isNil: DefaultSpectralBound else: bound.getFloat())
+  self.powerIterations = (
+    if iterations.isNil: DefaultPowerIterations else: iterations.getInt()
+  )
+  self.factors = @[]
+  for spec in specs:
+    var factor = DeterminantFactor[F](
+      light: spec.masses[0],
+      heavy: (if spec.masses.len == 2: spec.masses[1] else: 0.0),
+      ratio: spec.masses.len == 2,
+      pseudofermions: spec.pseudofermions,
+      level: spec.level,
+      rational: spec.pseudofermions > 1
+    )
+    for i in 0..<spec.pseudofermions: factor.phi.add self.u[0].l.ColorVector()
+    if factor.rational:
+      # y = eigenvalue of A(light), in [light^2, light^2 + spectralBound]
+      let
+        nodes = [spec.settings, defaults]
+        n = float(spec.pseudofermions)
+        a = factor.light*factor.light
+        b = a + self.spectralBound
+        d = factor.heavy*factor.heavy - a
+        actionTolerance = block:
+          let t = nodes.lookup("action-tolerance")
+          if t.isNil: DefaultActionTolerance else: t.getFloat()
+      if not (a > 0.0): qexError factorName(spec.masses) & ": rational factor needs mass > 0"
+      var faction, fheatbath: TargetFunction
+      if factor.ratio:
+        faction = proc(y: float): float = pow((y + d)/y, 1.0/n)
+        fheatbath = proc(y: float): float = pow(y/(y + d), 0.5/n)
+      else:
+        faction = proc(y: float): float = pow(y, -1.0/n)
+        fheatbath = proc(y: float): float = pow(y, 0.5/n)
+      factor.heatbath = rationalFunction(fheatbath, a, b, nodes, "heatbath", actionTolerance)
+      factor.action = rationalFunction(faction, a, b, nodes, "action", DefaultActionTolerance)
+      factor.force = rationalFunction(faction, a, b, nodes, "md", DefaultMDTolerance)
+    self.factors.add factor
+
+proc describeFactors*(self: AlphasHMC): string =
+  for j, level in self.levels:
+    result &= &"fermion level {j}: integrator {level.integrator}, steps {level.steps}"
+    result &= (if j == 0: " per trajectory\n" else: &" per update of level {j-1}\n")
+    for k, factor in self.factors:
+      if factor.level != j: continue
+      let masses = (if factor.ratio: @[factor.light, factor.heavy] else: @[factor.light])
+      let n = factor.pseudofermions
+      result &= &"  factor {k}: " & factorName(masses)
+      if n == 1: result &= ", 1 pseudofermion, exact\n"
+      else:
+        result &= &", {n} pseudofermions, rational in y = A({factor.light})\n"
+        if factor.ratio:
+          let d = factor.heavy*factor.heavy - factor.light*factor.light
+          result &= &"    action and md: ((y + d)/y)^(1/{n}), "
+          result &= &"heatbath: (y/(y + d))^(1/{2*n}), d = {d}\n"
+        else:
+          result &= &"    action and md: y^(-1/{n}), heatbath: y^(1/{2*n})\n"
+        result &= "    heatbath " & $factor.heatbath & "\n"
+        result &= "    action " & $factor.action & "\n"
+        result &= "    md " & $factor.force & "\n"
+  let gaugeOuter = self.levels.len - 1
+  result &= &"gauge level: integrator {self.gaugeLevel.integrator}, "
+  result &= &"steps {self.gaugeLevel.steps} per update of level {gaugeOuter}\n"
+  if self.factors.anyIt(it.rational):
+    result &= &"spectral bound on A(0): {self.spectralBound}, "
+    result &= &"power iterations: {self.powerIterations}\n"
+
 proc `$`*(self: AlphasHMC): string =
   let
     params = (
@@ -385,7 +669,6 @@ proc `$`*(self: AlphasHMC): string =
       parallel_RNG: self.prng.generator,
       beta: self.beta,
       mass: self.mass,
-      hasenbusch_mass: self.hmass,
       plaquette_coefficient: Cp,
       rectangle_coefficient: Cr
     )
@@ -411,17 +694,8 @@ proc `$`*(self: AlphasHMC): string =
       let seed = self.jsonInfo["hmc"]["parallel-seed"].getStr()
       result &= "parallel seed: " & $seed & "\n"
     if tag.replace("_"," ") == "number of trajectories":
-      let 
-        outerInteg = self.jsonInfo["fermion"]["integrator"].getStr()
-        innerInteg = self.jsonInfo["gauge"]["integrator"].getStr()
-        outerSteps = $self.jsonInfo["fermion"]["steps"].getInt()
-        innerSteps = $self.jsonInfo["gauge"]["steps"].getInt()
-        start = self.jsonInfo["hmc"]["gauge-start"].getStr()
-      result &= "outer (fermion/Hasenbusch) integrator: " & outerInteg & "\n"
-      result &= "outer (fermion/Hasenbusch) steps: " & outerSteps & "\n"
-      result &= "inner (gauge) integrator: " & innerInteg & "\n"
-      result &= "inner (gauge) steps per outer (fermion/Hasenbusch) gauge update: " 
-      result &= innerSteps & "\n"
+      let start = self.jsonInfo["hmc"]["gauge-start"].getStr()
+      result &= self.describeFactors()
       result &= "gauge start: " & start & "\n"
   if self.jsonInfo["action"].hasKey("unitary-projection"):
     if self.jsonInfo["action"]["unitary-projection"].hasKey("method"):
@@ -479,10 +753,14 @@ template newAlphasHMC*(build: untyped): auto =
            of false: newLayout(latLayout,info["rank-geometry"].getIntSeq())
        of false: newLayout(latLayout)
 
-    # variables injected to caller's template call
-    fermionSteps {.inject.} = info["fermion"]["steps"].getInt()
+    # time scales and determinant factors
+    mdLevels = info.fermionLevels()
+
+    # variables injected to caller's template call (outermost fermion level;
+    # "newMolecularDynamics" builds the integrator for all levels)
+    fermionSteps {.inject.} = mdLevels.levels[0].steps
     gaugeSteps {.inject.} = info["gauge"]["steps"].getInt()
-    fermionIntegrator {.inject.} = info.setIntegrator("fermion")
+    fermionIntegrator {.inject.} = toIntegratorProc(mdLevels.levels[0].integrator)
     gaugeIntegrator {.inject.} = info.setIntegrator("gauge")
     start {.inject.} = info["hmc"]["gauge-start"].getStr()
   
@@ -515,7 +793,6 @@ template newAlphasHMC*(build: untyped): auto =
   (
     hisq.beta,
     hisq.mass,
-    hisq.hmass,
     hisq.bcs,
     hisq.spa,
     hisq.spf,
@@ -523,7 +800,6 @@ template newAlphasHMC*(build: untyped): auto =
   ) = (
     beta,
     info["action"]["mass"].getFloat(),
-    info["action"]["hasenbusch-mass"].getFloat(),
     "pppa",
     newSolverParams(info,"action"),
     newSolverParams(info,"force"),
@@ -537,20 +813,22 @@ template newAlphasHMC*(build: untyped): auto =
   (
     hisq.u,
     hisq.u0,
-    hisq.su,
-    hisq.phi,
-    hisq.hphi,
-    hisq.psi,
-    hisq.hpsi
+    hisq.su
   ) = (
     lo.newGauge(),
     lo.newGauge(),
-    lo.newGauge(),
-    lo.ColorVector(),
-    lo.ColorVector(),
-    lo.ColorVector(),
-    lo.ColorVector()
+    lo.newGauge()
   )
+
+  # Determinant factors (pseudofermion fields, rational approximations)
+  hisq.levels = mdLevels.levels
+  hisq.gaugeLevel = MDLevel(
+    integrator: info["gauge"]["integrator"].getStr(),
+    steps: gaugeSteps
+  )
+  hisq.setupFactors(mdLevels.factors, info)
+  hisq.forceMonitor = info["hmc"].hasKey("force-monitor") and 
+    info["hmc"]["force-monitor"].getBool()
   case start:
     of "cold","frozen","symmetric": hisq.u.unit()
     of "hot","random": 
@@ -691,67 +969,224 @@ proc kineticAction*(self: AlphasHMC): float = 0.5*self.p.pnorm2
 
 proc gaugeAction*(self: AlphasHMC): float = self.gc.gaugeActionOneLoopHISQ(self.u)
 
-proc fermionAction*(self: AlphasHMC): float =
-  var 
-    hpsit = self.u[0].l.ColorVector()
-    fact: float
-  self.psi.zeroFermion()
-  hpsit.zeroFermion()
-  self.hpsi.zeroFermion()
-  threads: self.stag.D(hpsit, self.hphi, -self.hmass)
-  self.stag.solve(self.psi, self.phi, -self.hmass, self.spa)
-  self.stag.solve(self.hpsi, hpsit, -self.mass, self.spa)
+proc shiftedSolve*[S,F](
+    stag: S;
+    xs: seq[F];
+    b: F;
+    mass: float;
+    shifts: seq[float];
+    sp0: var SolverParams;
+    label: string;
+    checkResidual: bool
+  ) =
+  ## Brief: xs[k] = (A(mass) + shifts[k])^(-1) b on even sites (multi-shift CG)
+  ## Details:
+  ## A(m) = D(m) D(m)^dagger on even sites; stagD2ee with mass^2 m2 applies
+  ## 4 A(sqrt(m2)). b must vanish on odd sites; xs vanish on odd sites. The
+  ## smallest shift is the base system. The stopping criterion of sp0 applies
+  ## to the base system; the shifted systems converge faster. With
+  ## checkResidual the largest true relative residual |r|^2/|b|^2 over all
+  ## shifts is recorded in the solver statistics.
+  tic()
+  let n = shifts.len
+  var order = toSeq(0..<n)
+  order.sort(proc(i, j: int): int = cmp(shifts[i], shifts[j]))
+  let m2 = mass*mass + shifts[order[0]] # base system: 4 (A(mass) + smallest shift)
+  var
+    ys = newSeq[F](n)
+    sigmas = newSeq[float](n)
+    sp = sp0
+    b2, r2max: float
+  for j in 0..<n:
+    ys[j] = xs[order[j]]
+    sigmas[j] = 4.0*(shifts[order[j]] - shifts[order[0]])
   threads:
-    let factt = self.psi.norm2() + self.hpsi.norm2()
+    for j in 0..<n: ys[j] := 0
+    let b2t = b.norm2
+    threadMaster: b2 = b2t
+  proc op(a, x: F; shift: float = 0.0) =
     threadBarrier()
-    threadMaster: fact = factt
-  return 0.5*fact 
+    stagD2ee(stag.se, stag.so, a, stag.g, x, m2 + 0.25*shift)
+  sp.resetStats()
+  dec sp.verbosity
+  sp.usePrevSoln = false
+  sp.subset.layoutSubset(b.l, "even")
+  var cgm = newCgmState(ys, b, sigmas, false)
+  cgm.solve(op, sp)
+  threads:
+    for j in 0..<n: ys[j] := 4.0*ys[j]
+  if checkResidual:
+    var t = newOneOf(b)
+    for k in 0..<n:
+      var r2: float
+      threads:
+        t := 0
+        threadBarrier()
+        stagD2ee(stag.se, stag.so, t, stag.g, xs[k], mass*mass + shifts[k])
+        threadBarrier()
+        t.even -= 4.0*b
+        threadBarrier()
+        let r2t = t.even.norm2
+        threadMaster: r2 = r2t
+      r2max = max(r2max, r2/(16.0*b2))
+    sp.r2.init r2max
+  else: sp.r2.init cgm.r2/b2
+  sp.calls = 1
+  sp.seconds = getElapsedTime()
+  sp.flops = float((stag.g.len*4*72+60)*b.l.nEven*sp.iterations)
+  sp.flops += float(4*b.l.nEven*sp.iterations*n)
+  if sp0.verbosity > 0: echo label, " multi-shift (", n, " shifts): ", sp.getStats
+  sp0.addStats(sp)
+
+proc applyRational*[S,F](
+    stag: S;
+    r, x: F;
+    mass: float;
+    f: RationalFunction;
+    sp: var SolverParams;
+    label: string
+  ) =
+  ## Brief: r = f(A(mass)) x on even sites; x must vanish on odd sites
+  var xs = newSeq[F](f.shifts.len)
+  for k in 0..<xs.len: xs[k] = newOneOf(x)
+  stag.shiftedSolve(xs, x, mass, f.shifts, sp, label, checkResidual = true)
+  threads:
+    r := f.constant*x
+    for k in 0..<xs.len: r += f.residues[k]*xs[k]
+    r.odd := 0
+
+proc rationalAction*[S,F](
+    stag: S;
+    phi: F;
+    mass: float;
+    f: RationalFunction;
+    sp: var SolverParams
+  ): float =
+  ## Brief: (1/2) phi^dagger f(A(mass)) phi; phi must vanish on odd sites
+  var
+    xs = newSeq[F](f.shifts.len)
+    s: float
+  for k in 0..<xs.len: xs[k] = newOneOf(phi)
+  stag.shiftedSolve(xs, phi, mass, f.shifts, sp, "action", checkResidual = true)
+  threads:
+    var st = f.constant*phi.norm2
+    for k in 0..<xs.len: st += f.residues[k]*redot(phi, xs[k])
+    threadMaster: s = st
+  return 0.5*s
+
+proc factorAction*(self: AlphasHMC; k: int): float =
+  ## Brief: pseudofermion action of determinant factor k
+  let factor = self.factors[k]
+  for ipf in 0..<factor.phi.len:
+    let phi = factor.phi[ipf]
+    if factor.rational:
+      result += self.stag.rationalAction(phi, factor.light, factor.action, self.spa)
+    else:
+      var
+        psi = newOneOf(phi)
+        s: float
+      psi.zeroFermion()
+      if factor.ratio:
+        var t = newOneOf(phi)
+        t.zeroFermion()
+        threads: self.stag.D(t, phi, -factor.heavy)
+        self.stag.solve(psi, t, -factor.light, self.spa)
+      else: self.stag.solve(psi, phi, -factor.light, self.spa)
+      threads:
+        let st = psi.norm2()
+        threadBarrier()
+        threadMaster: s = st
+      result += 0.5*s
+
+proc fermionActions*(self: AlphasHMC): seq[float] =
+  for k in 0..<self.factors.len: result.add self.factorAction(k)
+
+proc fermionAction*(self: AlphasHMC): float = self.fermionActions.sum
 
 proc hamiltonian*(self: AlphasHMC): float =
   var h = (kinetic: 0.0, gauge: 0.0, fermion: 0.0)
+  let fs = self.fermionActions()
   h.kinetic = self.kineticAction()
   h.gauge = self.gaugeAction()
-  h.fermion = self.fermionAction()
+  h.fermion = fs.sum
   var prnt = ""
   for tag,val in h.fieldPairs: prnt = prnt & tag & ": " & $(val) & " "
   echo prnt
+  echo "fermion factors: ", fs.mapIt($it).join(" ")
   result = h.kinetic + h.gauge + h.fermion
 
 #[ Heatbath methods ]#
 
-proc pseudofermion(
-    stag: auto; 
-    phi, hphi: auto;
-    psi, hpsi: auto; 
-    mass, hmass: float;
-    spa: var SolverParams
-  ) =
-  var hphit = psi.l.ColorVector()
-  phi.zeroFermion()
-  hphit.zeroFermion()
-  hphi.zeroFermion()
-  threads:
-    stag.D(phi, psi, -hmass)
-    stag.D(hphit, hpsi, -mass)
-  stag.solve(hphi, hphit, -hmass, spa)
-  threads:
-    phi.odd := 0
-    hphi.odd := 0
-
 proc momentumHeatbath*(self: var AlphasHMC) = self.prng.randomTAHGaussian(self.p)
 
 proc fermionHeatbath*(self: var AlphasHMC) =
-  self.prng.randomComplexGaussian(self.hpsi)
-  self.prng.randomComplexGaussian(self.psi)
-  self.stag.pseudofermion(
-    self.phi, self.hphi, self.psi, self.hpsi, self.mass, self.hmass, self.spa
-  )
+  ## Brief: phi = X^(1/2) xi for each root X of each factor, xi Gaussian
+  let hmc = self # ref: usable inside threads blocks
+  for k in 0..<self.factors.len:
+    let factor = self.factors[k]
+    for ipf in 0..<factor.phi.len:
+      let phi = factor.phi[ipf]
+      var psi = self.u[0].l.ColorVector()
+      self.prng.randomComplexGaussian(psi)
+      if factor.rational:
+        threads: psi.odd := 0
+        self.stag.applyRational(phi, psi, factor.light, factor.heatbath, self.spa, "heatbath")
+      else:
+        phi.zeroFermion()
+        if factor.ratio:
+          var t = psi.l.ColorVector()
+          t.zeroFermion()
+          threads: hmc.stag.D(t, psi, -factor.light)
+          self.stag.solve(phi, t, -factor.heavy, self.spa)
+        else:
+          threads: hmc.stag.D(phi, psi, -factor.light)
+        threads: phi.odd := 0
+
+proc largestEigenvalue*[F](self: AlphasHMC; start: F; iterations: int): float =
+  ## Brief: power-method estimate of the largest eigenvalue of A(0)
+  ## Details: a lower bound on the true largest eigenvalue that approaches it
+  ## as the number of iterations grows
+  var
+    x = newOneOf(start)
+    y = newOneOf(start)
+    lambda: float
+  threads:
+    x := 0
+    y := 0
+    threadBarrier()
+    x.even := start
+  for it in 0..<iterations:
+    threads:
+      stagD2ee(self.stag.se, self.stag.so, y, self.stag.g, x, 0.0)
+      threadBarrier()
+      let
+        xy = x.even.redot(y)
+        xx = x.even.norm2
+        yy = y.even.norm2
+      threadMaster: lambda = 0.25*xy/xx
+      threadBarrier()
+      x.even := (1.0/sqrt(yy))*y
+  return lambda
+
+proc checkSpectralBound*(self: AlphasHMC) =
+  ## Brief: stop if A(0) has an eigenvalue above the rational approximations' range
+  if self.powerIterations <= 0: return
+  for factor in self.factors:
+    if factor.rational:
+      let lambda = self.largestEigenvalue(factor.phi[0], self.powerIterations)
+      echo &"largest eigenvalue of A(0) (power method, {self.powerIterations} iterations): ",
+        lambda, " (spectral bound: ", self.spectralBound, ")"
+      if lambda > self.spectralBound:
+        qexError &"largest eigenvalue of A(0) is at least {lambda}, above the " &
+          &"spectral bound {self.spectralBound}; raise \"spectral-bound\""
+      return
 
 proc prepare*(self: var AlphasHMC) =
   self.backup()
   self.smear()
   self.momentumHeatbath()
   self.fermionHeatbath()
+  self.checkSpectralBound()
   self.hi = self.hamiltonian()
 
 #[ Molecular dynamics methods ]#
@@ -795,89 +1230,6 @@ proc reverse*(self: var AlphasHMC): float =
   result = self.hamiltonian()
 
   restore(self.p, p2, self.u, u2)
-
-proc fermionForce[S,T](
-    f: auto; 
-    smearedForce: proc; 
-    p,hp: S; 
-    g: T; 
-    ffac,hfac: float
-  ) =
-  # reverse accumulation of the derivative
-  var
-    f1 = f.newOneOf()
-    ff = f.newOneOf()
-    ht: array[4,Shifter[typeof(hp),typeof(hp[0])]]
-    t: array[4,Shifter[typeof(p),typeof(p[0])]]
-  
-  when defined(AlphasHYP): discard
-  else:
-    var f3 = f.newOneOf()
-    var ht3: array[4,Shifter[typeof(hp),typeof(hp[0])]]
-    var t3: array[4,Shifter[typeof(p),typeof(p[0])]]
-
-  # Prepare shifts
-  for mu in 0..<f.len:
-    # Single shift
-    t[mu] = newShifter(p,mu,1)
-    ht[mu] = newShifter(hp,mu,1)
-    discard t[mu] ^* p
-    discard ht[mu] ^* hp
-
-    # Triple shift
-    when defined(AlphasHYP): discard
-    else:
-      t3[mu] = newShifter(p,mu,3)
-      ht3[mu] = newShifter(hp,mu,3)
-      discard t3[mu] ^* p
-      discard ht3[mu] ^* hp
-
-  # 1. Dslash
-  const n = p[0].len
-  threads:
-    for mu in 0..<f.len:
-      for i in f[mu]: # Heavy fermion
-        forO a, 0, n-1:
-          forO b, 0, n-1:
-            f1[mu][i][a,b] := ffac * p[i][a] * t[mu].field[i][b].adj
-            when defined(AlphasHYP): discard
-            else:
-              f3[mu][i][a,b] := ffac * p[i][a] * t3[mu].field[i][b].adj
-    threadBarrier()  
-    for mu in 0..<f.len:
-      for i in f[mu]: # Hasenbusch fermion
-        forO a, 0, n-1:
-          forO b, 0, n-1:
-            f1[mu][i][a,b] += hfac * hp[i][a] * ht[mu].field[i][b].adj
-            when defined(AlphasHYP): discard
-            else:
-              f3[mu][i][a,b] += hfac * hp[i][a] * ht3[mu].field[i][b].adj
-
-  # 2. correcting phase
-  threads:
-    when defined(AlphasHYP): f1.rephase
-    else: g.rephase
-    for mu in 0..<f.len:
-      for i in f[mu].odd:
-        f1[mu][i] *= -1
-        when defined(AlphasHYP): discard
-        else: f3[mu][i] *= -1
-
-  # 3. smearing
-  threads:
-    for mu in 0..<ff.len: ff[mu] := 0
-  when defined(AlphasHYP): ff.smearedForce(f1)
-  else: ff.smearedForce(f1, f3)
-
-  # 4. Tₐ ReTr( Tₐ U F† )
-  threads:
-    for mu in 0..<f.len:
-      for i in f[mu]: f1[mu][i] := ff[mu][i] * g[mu][i].adj
-    threadBarrier()
-    when defined(AlphasHYP): discard
-    else: g.rephase
-    for mu in 0..<f.len:
-      for i in f[mu]: f[mu][i].projectTAH(f1[mu][i])
 
 proc sq(x: float): float = x*x
 
@@ -935,7 +1287,15 @@ proc forceSolve[T](
   if sp0.verbosity>0: echo "stagSolve: ", sp.getStats
   sp0.addStats(sp)
 
-proc fermionForce*(self: var AlphasHMC; dtau: float) =
+proc fermionForce*(self: var AlphasHMC; dtaus: openArray[float]; only: int = -1) =
+  ## Brief: fermion force times step size, summed over the factors of every
+  ## level j with dtaus[j] != 0, in one pass through the smearing chain rule
+  ## Details: a term (1/2) c phi^dagger A(m)^(-1) phi contributes with weight
+  ## 0.25 c dtau through psi, psi.even = A(m)^(-1) phi (see forceSolve). A 
+  ## single-mass factor has c = 1 at m = light; a ratio factor c = heavy^2 - 
+  ## light^2 at m = light; a rational term residue/(A(light) + shift) has 
+  ## c = residue at m^2 = light^2 + shift. With only >= 0, factor `only` alone.
+  let hmc = self # ref: usable inside threads blocks
   when defined(AlphasHYP): 
     let smearedForce = self.params.smearRephase(
       self.u, self.su, self.su, regulate = true
@@ -944,11 +1304,99 @@ proc fermionForce*(self: var AlphasHMC; dtau: float) =
     let smearedForce = self.params.smearRephase(
       self.u, self.su, self.sul, regulate = true
     )
-  let ffac = 0.25*dtau
-  let hfac = ffac*(self.hmass.sq-self.mass.sq)
-  self.stag.forceSolve(self.psi, self.phi, self.hmass, self.spf)
-  self.stag.forceSolve(self.hpsi, self.hphi, self.mass, self.spf)
-  self.f.fermionForce(smearedForce, self.psi, self.hpsi, self.u, ffac, hfac)
+  var
+    f1 = self.f.newOneOf()
+    ff = self.f.newOneOf()
+    tmp = self.u[0].l.ColorVector()
+    t: array[4,Shifter[typeof(tmp),typeof(tmp[0])]]
+  when defined(AlphasHYP): discard
+  else:
+    var
+      f3 = self.f.newOneOf()
+      t3: array[4,Shifter[typeof(tmp),typeof(tmp[0])]]
+  for mu in 0..<self.f.len:
+    t[mu] = newShifter(tmp,mu,1)
+    when defined(AlphasHYP): discard
+    else: t3[mu] = newShifter(tmp,mu,3)
+  threads:
+    for mu in 0..<f1.len:
+      f1[mu] := 0
+      when defined(AlphasHYP): discard
+      else: f3[mu] := 0
+
+  # 1. Dslash: f1 += c psi (x) (shifted psi)^dagger; f3 likewise for three hops
+  const n = tmp[0].len
+  template accumulate(psi: untyped; c: float) =
+    let cc = c
+    for mu in 0..<self.f.len:
+      discard t[mu] ^* psi
+      when defined(AlphasHYP): discard
+      else: discard t3[mu] ^* psi
+    threads:
+      for mu in 0..<f1.len:
+        for i in f1[mu]:
+          forO a, 0, n-1:
+            forO b, 0, n-1:
+              f1[mu][i][a,b] += cc * psi[i][a] * t[mu].field[i][b].adj
+              when defined(AlphasHYP): discard
+              else:
+                f3[mu][i][a,b] += cc * psi[i][a] * t3[mu].field[i][b].adj
+  for k in 0..<self.factors.len:
+    let 
+      factor = self.factors[k]
+      dtau = dtaus[factor.level]
+    if dtau == 0.0 or (only >= 0 and k != only): continue
+    for ipf in 0..<factor.phi.len:
+      let phi = factor.phi[ipf]
+      var psi = newOneOf(phi)
+      if factor.rational:
+        let r = factor.force
+        var xs = newSeq[typeof(phi)](r.shifts.len)
+        for j in 0..<xs.len: xs[j] = newOneOf(phi)
+        self.stag.shiftedSolve(
+          xs, phi, factor.light, r.shifts, self.spf, "force", checkResidual = false
+        )
+        for j in 0..<xs.len:
+          threads:
+            stagD2(hmc.stag.so, psi, hmc.stag.g, xs[j], 0, 0)
+            threadBarrier()
+            psi.even := xs[j]
+          accumulate(psi, 0.25*dtau*r.residues[j])
+      else:
+        self.stag.forceSolve(psi, phi, factor.light, self.spf)
+        if factor.ratio: 
+          accumulate(psi, 0.25*dtau*(factor.heavy.sq-factor.light.sq))
+        else: accumulate(psi, 0.25*dtau)
+
+  # 2. correcting phase
+  threads:
+    when defined(AlphasHYP): f1.rephase
+    else: hmc.u.rephase
+    for mu in 0..<f1.len:
+      for i in f1[mu].odd:
+        f1[mu][i] *= -1
+        when defined(AlphasHYP): discard
+        else: f3[mu][i] *= -1
+
+  # 3. smearing
+  threads:
+    for mu in 0..<ff.len: ff[mu] := 0
+  when defined(AlphasHYP): ff.smearedForce(f1)
+  else: ff.smearedForce(f1, f3)
+
+  # 4. Tₐ ReTr( Tₐ U F† )
+  threads:
+    for mu in 0..<hmc.f.len:
+      for i in hmc.f[mu]: f1[mu][i] := ff[mu][i] * hmc.u[mu][i].adj
+    threadBarrier()
+    when defined(AlphasHYP): discard
+    else: hmc.u.rephase
+    for mu in 0..<hmc.f.len:
+      for i in hmc.f[mu]: hmc.f[mu][i].projectTAH(f1[mu][i])
+
+proc fermionForce*(self: var AlphasHMC; dtau: float) =
+  ## Brief: fermion force times dtau, all levels
+  self.fermionForce(newSeqWith(self.levels.len, dtau))
 
 proc gaugeForce*(self: var AlphasHMC) = self.gc.gaugeForceOneLoopHISQ(self.u, self.f)
 
@@ -976,13 +1424,104 @@ proc updateMomentum*(self: var AlphasHMC; dtau: float) =
 
 proc updateMomentum*(self: var AlphasHMC) = self.p.updateMomentum(self.f)
 
+proc forceNorms*[F](f: seq[F]): tuple[rms, max: float] =
+  ## Brief: root-mean-square and maximum over links of |F| = sqrt(tr F^dagger F)
+  var a, b: float
+  threads:
+    var at, bt: float
+    for mu in f.low..f.high:
+      for s in f[mu]:
+        let d = f[mu][s].norm2
+        at += d.simdSum
+        let m = d.simdMax
+        if bt < m: bt = m
+    threadRankSum at
+    threadRankMax bt
+    threadMaster: (a, b) = (at, bt)
+  return (sqrt(a/float(f.len*f[0].l.physVol)), sqrt(b))
+
+proc updateMomentumFermion*(self: var AlphasHMC; dtaus: openArray[float]) =
+  ## Brief: momentum kick by the factors of every level j with dtaus[j] != 0
+  ## Details: with "force-monitor" each factor is applied separately and its
+  ## force per link (force/dtau) is printed
+  var active = false
+  for factor in self.factors:
+    if dtaus[factor.level] != 0.0: active = true
+  if not active: return
+  if self.forceMonitor:
+    for k in 0..<self.factors.len:
+      let j = self.factors[k].level
+      if dtaus[j] == 0.0: continue
+      self.fermionForce(dtaus, only = k)
+      let n = self.f.forceNorms
+      echo &"FORCE factor {k} level {j}: dtau {dtaus[j]:.6g} ",
+        &"rms {n.rms/abs(dtaus[j]):.6g} max {n.max/abs(dtaus[j]):.6g}"
+      self.updateMomentum()
+  else:
+    self.fermionForce(dtaus)
+    self.updateMomentum()
+
 proc updateMomentumFermion*(self: var AlphasHMC; dtau: float) =
-  self.fermionForce(dtau)
-  self.updateMomentum()
+  ## Brief: momentum kick by all fermion levels with the same step
+  self.updateMomentumFermion(newSeqWith(self.levels.len, dtau))
 
 proc updateMomentumGauge*(self: var AlphasHMC; dtau: float) =
   self.gaugeForce()
+  if self.forceMonitor:
+    let n = self.f.forceNorms
+    echo &"FORCE gauge: dtau {dtau:.6g} rms {n.rms:.6g} max {n.max:.6g}"
   self.updateMomentum(dtau)
+
+proc newMolecularDynamics*(self: AlphasHMC): Integrator =
+  ## Brief: nested integrator over the fermion levels and the gauge level
+  ## Details: fermion level 0 is outermost; each next level, and finally the 
+  ## gauge level, integrates the gauge-field update of the level enclosing it.
+  ## Kicks due at the same point of the trajectory are applied together, 
+  ## with one fermion force evaluation for all of their fermion levels.
+  ## A force-gradient kick of one level costs two evaluations of its force: the
+  ## links are moved along the force, the kick uses the force found there, and
+  ## the links are restored (Yin and Mawhinney, arXiv:1111.5059).
+  var hmc = self
+  var saved: type(self.u)
+  proc mdt(dtau: float) = hmc.updateGauge(dtau)
+  proc mdvAll(dtaus, gradients: openarray[float]) =
+    var plain = @dtaus
+    for j in 0..<dtaus.len:
+      if gradients[j] != 0.0: plain[j] = 0.0
+    if plain[0] != 0.0: hmc.updateMomentumGauge(plain[0])
+    if plain.len > 1: hmc.updateMomentumFermion(plain[1..^1])
+    for j in 0..<dtaus.len:
+      if gradients[j] == 0.0: continue
+      if dtaus[j] == 0.0: qexError "force gradient without a kick"
+      let (kick, shift) = approximateFGcoeff(dtaus[j], gradients[j])
+      var only = newSeq[float](dtaus.len)
+      if saved.len == 0: saved = hmc.u.newOneOf()
+      threads:
+        for mu in 0..<hmc.u.len: saved[mu] := hmc.u[mu]
+      if j == 0:
+        hmc.gaugeForce()
+        hmc.u.updateGauge(hmc.f, -shift)
+        hmc.updateMomentumGauge(kick)
+      else:
+        only[j] = shift
+        hmc.fermionForce(only[1..^1])
+        hmc.u.updateGauge(hmc.f, -1.0)
+        only[j] = kick
+        hmc.updateMomentumFermion(only[1..^1])
+      threads:
+        for mu in 0..<hmc.u.len: hmc.u[mu] := saved[mu]
+  let (V,T) = newIntegratorPair(mdvAll, mdt)
+  # index V in increasing order: mdevolve's `[]` builds every missing entry
+  # with the requested index, so V[2] before V[1] would make V[1] step dtau[2]
+  var kicks: seq[Integrator]
+  for j in 0..self.levels.len: kicks.add V[j]
+  result = toIntegratorProc(self.gaugeLevel.integrator)(
+    steps = self.gaugeLevel.steps, V = kicks[0], T = T
+  )
+  for j in countdown(self.levels.high, 0):
+    result = toIntegratorProc(self.levels[j].integrator)(
+      steps = self.levels[j].steps, V = kicks[j+1], T = result
+    )
 
 #[ Hamiltonian Monte Carlo methods ]#
 
@@ -1101,6 +1640,69 @@ proc forceCheck*(self: var AlphasHMC; dtau: float) =
   echo "dS from actions: ", ds1
   echo "dS from forces: ", ds2
 
+proc rationalCheck*(self: AlphasHMC; iterations: int = 200) =
+  ## Brief: checks of the rational factors on the current (smeared) gauge field
+  ## Details: for a rational factor X with n roots, action and md 
+  ## approximations f and g of X^(1/n), heatbath approximation h of 
+  ## X^(-1/(2n)), and xi Gaussian on even sites, prints
+  ##   |h h f xi - xi|/|xi|          (heatbath and action consistent)
+  ##   |f^n xi - X xi|/|X xi|        (action approximation reproduces X)
+  ##   |g^n xi - X xi|/|X xi|        (md approximation reproduces X)
+  ## and a power-method estimate of the largest eigenvalue of A(0).
+  ## X = A(light)^(-1) for a single-mass factor (sign of the power as in the
+  ## action: det A = 1/det A^(-1)), X = A(heavy) A(light)^(-1) for a ratio.
+  let l = self.u[0].l
+  var
+    xi = l.ColorVector()
+    exact = l.ColorVector()
+    y = l.ColorVector()
+    a = l.ColorVector()
+    b = l.ColorVector()
+    sp = self.spa
+  self.prng.randomComplexGaussian(xi)
+  threads: xi.odd := 0
+  let lambda = self.largestEigenvalue(xi, iterations)
+  echo &"largest eigenvalue of A(0), {iterations} power iterations: {lambda}",
+    &" (spectral bound {self.spectralBound})"
+  proc relative(u, v: auto): float =
+    var 
+      t = newOneOf(u)
+      d2, v2: float
+    threads:
+      t := u - v
+      t.odd := 0
+      threadBarrier()
+      let 
+        d2t = t.norm2
+        v2t = v.even.norm2
+      threadMaster: (d2, v2) = (d2t, v2t)
+    return sqrt(d2/v2)
+  for k in 0..<self.factors.len:
+    let factor = self.factors[k]
+    if not factor.rational: continue
+    let n = factor.pseudofermions
+    # exact X xi
+    threads: y := 0
+    self.stag.solveEE(y, xi, factor.light, sp)
+    threads:
+      if factor.ratio:
+        let d = factor.heavy*factor.heavy - factor.light*factor.light
+        exact := xi + (4.0*d)*y
+      else: exact := 4.0*y
+      exact.odd := 0
+    # h h f xi
+    self.stag.applyRational(a, xi, factor.light, factor.action, sp, "check")
+    self.stag.applyRational(b, a, factor.light, factor.heatbath, sp, "check")
+    self.stag.applyRational(a, b, factor.light, factor.heatbath, sp, "check")
+    echo &"factor {k}: |h h f xi - xi|/|xi| = {relative(a, xi):.3e}"
+    for (name, f) in [("action", factor.action), ("md", factor.force)]:
+      threads: a := xi
+      for i in 0..<n:
+        self.stag.applyRational(b, a, factor.light, f, sp, "check")
+        threads: a := b
+      echo &"factor {k}: {name}: |f^{n} xi - X xi|/|X xi| = {relative(a, exact):.3e}",
+        &" (approximation error {f.auditError:.3e})"
+
 #[ example program ]#
 
 if isMainModule:
@@ -1136,21 +1738,8 @@ if isMainModule:
 
   # Construct HMC object
   var hmc = newAlphasHMC:
-    # Gauge link update
-    proc mdt(dtau: float) = hisq.updateGauge(dtau)
-
-    # Momentum update
-    proc mdvAll(dtau: openarray[float]) =
-      let (dtauG,dtauF) = (dtau[0],dtau[1])
-      if (dtauG != 0.0): hisq.updateMomentumGauge(dtauG)
-      if (dtauF != 0.0): hisq.updateMomentumFermion(dtauF)
-
-    # Construct nested integrator
-    let 
-      (V,T) = newIntegratorPair(mdvAll,mdt)
-      VG = gaugeIntegrator(steps = gaugeSteps, V = V[0], T = T)
-      VF = V[1]
-    integrator = fermionIntegrator(steps = fermionSteps, V = VF, T = VG)
+    # Nested integrator: fermion levels (outermost first), then gauge
+    integrator = hisq.newMolecularDynamics()
 
     # Read information from disk
     if start == "read":

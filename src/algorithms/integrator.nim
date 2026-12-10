@@ -50,6 +50,7 @@ converter toIntegratorProc*(s:string):IntegratorProc =
   of "4MN3F1GP":  # lambda = 0.2725431326761773  is  FUEL f3g a0=0.109
     if ss.len == 1: return mkProc1(Omelyan4MN3F1GP)
     else: return mkProc2(Omelyan4MN3F1GP)
+  of "4MN2F1GV": return mkProc1(Omelyan4MN2F1GV)
   of "4MN4F2GVG": return mkProc1(Omelyan4MN4F2GVG)
   of "4MN4F2GV": return mkProc1(Omelyan4MN4F2GV)
   of "4MN5F1GV": return mkProc1(Omelyan4MN5F1GV)
@@ -65,6 +66,7 @@ converter toIntegratorProc*(s:string):IntegratorProc =
       4MN5FV,0.2539785108410595,-0.03230286765269967,0.08398315262876693,0.6822365335719091
       6MN7FV
       4MN3F1GP,0.2470939580390842
+      4MN2F1GV
       4MN4F2GVG
       4MN4F2GV
       4MN5F1GV

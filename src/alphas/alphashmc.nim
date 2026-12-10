@@ -59,21 +59,8 @@ proc condensate(hmc: auto) =
 
 # Construct HMC object
 var hmc = newAlphasHMC:
-  # Gauge link update
-  proc mdt(dtau: float) = hisq.updateGauge(dtau)
-
-  # Momentum update
-  proc mdvAll(dtau: openarray[float]) =
-    let (dtauG,dtauF) = (dtau[0],dtau[1])
-    if (dtauG != 0.0): hisq.updateMomentumGauge(dtauG)
-    if (dtauF != 0.0): hisq.updateMomentumFermion(dtauF)
-
-  # Construct nested integrator
-  let 
-    (V,T) = newIntegratorPair(mdvAll,mdt)
-    VG = gaugeIntegrator(steps = gaugeSteps, V = V[0], T = T)
-    VF = V[1]
-  integrator = fermionIntegrator(steps = fermionSteps, V = VF, T = VG)
+  # Nested integrator: fermion levels (outermost first), then gauge
+  integrator = hisq.newMolecularDynamics()
 
   # Read information from disk
   if start == "read":
