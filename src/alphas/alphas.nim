@@ -635,7 +635,7 @@ proc setupFactors[U,F,F0](self: AlphasHMC[U,F,F0]; specs: seq[FactorSpec]; info:
 proc describeFactors*(self: AlphasHMC): string =
   for j, level in self.levels:
     result &= &"fermion level {j}: integrator {level.integrator}, steps {level.steps}"
-    result &= (if j == 0: " per trajectory\n" else: &" per update of level {j-1}\n")
+    result &= (if j == 0: " per trajectory\n" else: " per update of level " & $(j-1) & "\n")
     for k, factor in self.factors:
       if factor.level != j: continue
       let masses = (if factor.ratio: @[factor.light, factor.heavy] else: @[factor.light])
