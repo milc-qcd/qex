@@ -1,0 +1,25 @@
+# Theme for data_app.py (read from the script's folder, wherever streamlit is started).
+[client]
+toolbarMode = "minimal"
+
+[browser]
+gatherUsageStats = false
+
+[theme]
+baseRadius = "0.6rem"
+showWidgetBorder = true
+chartCategoricalColors = ["#257de0", "#f47230", "#00b894"]
+
+[theme.light]
+primaryColor = "#257de0"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#f4f6f9"
+textColor = "#191919"
+borderColor = "#e7e7e7"
+
+[theme.dark]
+primaryColor = "#338ced"
+backgroundColor = "#191919"
+secondaryBackgroundColor = "#222428"
+textColor = "#efefef"
+borderColor = "#303030"

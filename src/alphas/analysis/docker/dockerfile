@@ -48,7 +48,8 @@ COPY --from=builder /usr/local/lib/python3.10/site-packages /usr/local/lib/pytho
 RUN pip install --upgrade pip && pip install --no-cache-dir streamlit
 
 # Copy the rest of the application code
-COPY data_app.py plot.py ensemble_not_found.png .
+COPY data_app.py charts.py ensembles.py estimators.py plot.py ensemble_not_found.png .
+COPY .streamlit .streamlit
 
 # Expose the port your web application listens on
 EXPOSE 8501

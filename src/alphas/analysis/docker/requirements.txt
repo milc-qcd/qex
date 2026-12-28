@@ -3,3 +3,4 @@ numpy
 pyerrors
 seaborn
 statistics
+scipy
