@@ -378,3 +378,93 @@ def summary(x, calibration: Calibration | None = None) -> dict:
     out['half_pull'], out['R2'] = half_history(x, reference)
     out['mser'] = mser(x)[0]
     return out
+
+
+# Error on the covariance: the fixed-b law of the Bartlett estimator (Kiefer & Vogelsang 2005; Sun 2014), as in
+# the toolkit's covariance_uncertainty stage. The estimated covariance of the means is L Q L^T with L L^T the
+# true one and Q = sum_k lambda_k z_k z_k^T, z_k ~ N(0, 1_d), lambda_k the eigenvalues of the centered triangular
+# kernel at bandwidth ratio b = (lag + 1)/N times the IID-centering multiplier c = 1/r_Nm (bartlett.py eqn 6).
+
+def kernel_moments(b: float) -> tuple[float, float]:
+    """(sum lambda, sum lambda^2) of the continuous centered triangular kernel, without c (toolkit
+    _continuous_kernel_moments: tr(PKP) = 1 - h, tr((PKP)^2) = int K^2 - 2 int g^2 + h^2)."""
+    nodes, weights = np.polynomial.legendre.leggauss(3)
+    cuts = sorted({0.0, b, 1 - b, 1.0}) if b < 1 else [0.0, 1.0]
+    integral = 0.0
+    for lo, hi in zip(cuts[:-1], cuts[1:]):
+        r = (lo + hi)/2 + (hi - lo)*nodes/2
+        g = b - np.maximum(b - r, 0)**2/(2*b) - np.maximum(b - 1 + r, 0)**2/(2*b)
+        integral += (hi - lo)/2*np.dot(weights, g*g)
+    h = b - b*b/3
+    return 1 - h, 2*b/3 - b*b/6 - 2*integral + h*h
+
+
+def centering_multiplier(n: int, lag: int) -> float:
+    k = np.arange(1, lag + 1)
+    r = ((n - 1.0) - 2.0*np.sum((1.0 - k/(lag + 1.0))*(n - k))/n)/n
+    return 1.0/r
+
+
+@dataclass(frozen=True)
+class FixedB:
+    n: int
+    lag: int
+    b: float
+    multiplier: float
+    trace: float            # E[Q] = trace * 1: bias of the estimator relative to the true covariance
+    dof: float              # equivalent degrees of freedom (sum lambda)^2 / sum lambda^2
+    eigenvalues: np.ndarray # quadrature kernel eigenvalues (times c), for draws
+    moment_error: float     # largest relative error of the quadrature trace / second moment
+
+
+@lru_cache(maxsize=256)
+def fixed_b(n: int, lag: int) -> FixedB:
+    b = (lag + 1)/n
+    c = centering_multiplier(n, lag)
+    first, second = kernel_moments(b)
+    steps = int(min(1024, max(256, np.ceil(24/b))))
+    grid = (np.arange(steps) + 0.5)/steps
+    kernel = np.maximum(1 - np.abs(grid[:, None] - grid[None, :])/b, 0)
+    kernel = kernel - kernel.mean(0) - kernel.mean(1)[:, None] + kernel.mean()
+    eig = np.linalg.eigvalsh(kernel/steps)
+    eig = eig[eig > steps*np.finfo(float).eps*np.abs(eig).max()]
+    error = max(abs(eig.sum()/first - 1), abs(np.sum(eig**2)/second - 1))
+    return FixedB(n, lag, b, c, c*first, first*first/second, c*eig, float(error))
+
+
+@lru_cache(maxsize=64)
+def fixed_b_draws(n: int, lag: int, d: int, draws: int = 400, seed: int = 20261228) -> np.ndarray:
+    """Draws of Q/E[Q] in d dimensions (the estimated covariance in units of the true one)."""
+    law = fixed_b(n, lag)
+    rng = np.random.default_rng(seed)
+    out = np.empty((draws, d, d))
+    root = np.sqrt(law.eigenvalues)[None, :, None]
+    for start in range(0, draws, 50):
+        m = min(50, draws - start)
+        z = rng.normal(size=(m, len(law.eigenvalues), d))*root
+        out[start:start + m] = np.einsum('rki,rkj->rij', z, z)/law.trace
+    return out
+
+
+def chi2_inflation(n: int, lag: int, dmax: int, draws: int = 400) -> np.ndarray:
+    """E[chi^2]/d of a correlated fit whose covariance is the Bartlett estimate, d = 1 ... dmax
+    (whitening makes it independent of the true covariance); entry 0 (d = 1) is also the factor for each term
+    of an uncorrelated (diagonal-weight) fit."""
+    q = fixed_b_draws(n, lag, dmax, draws)
+    out = np.full(dmax, np.nan)
+    for d in range(1, dmax + 1):
+        try:
+            inv = np.linalg.inv(q[:, :d, :d])
+        except np.linalg.LinAlgError:
+            break
+        out[d - 1] = float(np.trace(inv, axis1=1, axis2=2).mean()/d)
+    return out
+
+
+def covariance_draws(covariance: np.ndarray, n: int, lag: int, draws: int = 400) -> np.ndarray:
+    """Covariance matrices drawn from the fixed-b law around the estimate (plug-in: the estimate as the
+    truth), for the spread of correlations and eigenvalues."""
+    w, v = np.linalg.eigh(covariance)
+    root = v*np.sqrt(np.clip(w, 0, None))
+    q = fixed_b_draws(n, lag, len(covariance), draws)
+    return np.einsum('ij,rjk,lk->ril', root, q, root)

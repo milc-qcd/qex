@@ -12,9 +12,11 @@ import pandas as pd
 
 MAX_POINTS = 4000
 
-LIGHT = {'series': ['#257de0', '#f47230', '#00b894'], 'muted': '#b3b3b3', 'ink': '#191919', 'ink2': '#666666',
+LIGHT = {'series': ['#257de0', '#f47230', '#00b894'], 'mass': ['#84b9f3', '#338ced', '#1b64be', '#0e3d7e'],
+         'muted': '#b3b3b3', 'ink': '#191919', 'ink2': '#666666',
          'grid': '#e7e7e7', 'axis': '#c2c2c2', 'band': '#257de0', 'neutral': '#efefef'}
-DARK = {'series': ['#338ced', '#e76624', '#00a888'], 'muted': '#5c5c5c', 'ink': '#efefef', 'ink2': '#9c9c9c',
+DARK = {'series': ['#338ced', '#e76624', '#00a888'], 'mass': ['#cce3fd', '#84b9f3', '#338ced', '#1b64be'],
+        'muted': '#5c5c5c', 'ink': '#efefef', 'ink2': '#9c9c9c',
         'grid': '#303030', 'axis': '#474747', 'band': '#338ced', 'neutral': '#383838'}
 STATUS = {'good': '#0aac23', 'warning': '#fbb315', 'serious': '#f18a59', 'critical': '#dc3c3d'}
 SEQUENTIAL = ['#cce3fd', '#9dc8f7', '#6aabf1', '#338ced', '#2370cd', '#1757ac', '#0e3d7e']
@@ -139,7 +141,9 @@ def lines(frame: pd.DataFrame, x: str, y: str, series: str | None = None, *, tit
     xs = alt.Scale(type='log' if log_x else 'linear', zero=False, nice=False)
     ys = alt.Scale(type='log' if log_y else 'linear', zero=False, domain=y_domain) if y_domain else \
         alt.Scale(type='log' if log_y else 'linear', zero=False)
-    base = alt.Chart(frame).encode(x=alt.X(f'{x}:Q', title=title_x, scale=xs))
+    integer_x = bool(len(frame)) and np.all(np.mod(np.asarray(frame[x], float), 1) == 0) and not log_x
+    base = alt.Chart(frame).encode(x=alt.X(f'{x}:Q', title=title_x, scale=xs,
+                                           axis=alt.Axis(format='d', tickMinStep=1) if integer_x else alt.Axis()))
     yaxis = _axis(title_y, frame[y])
     layers = []
     if band:
@@ -189,7 +193,7 @@ def bars(frame: pd.DataFrame, category: str, value: str, *, title: str, error: s
 
 
 def heatmap(matrix: np.ndarray, labels, *, title: str, diverging: bool = True, height: int = 320) -> alt.Chart:
-    labels = [f'{v:g}' for v in labels]
+    labels = [f'{v:g}' if isinstance(v, (int, float, np.integer, np.floating)) else str(v) for v in labels]
     i, j = np.meshgrid(range(len(labels)), range(len(labels)), indexing='ij')
     frame = pd.DataFrame({'row': np.array(labels)[i.ravel()], 'column': np.array(labels)[j.ravel()],
                           'value': matrix.ravel()})
@@ -220,3 +224,58 @@ def complex_plane(re, im, order, *, title: str, height: int = 320) -> alt.Chart:
         tooltip=[alt.Tooltip('order:Q', title='trajectory', format=',.0f'), alt.Tooltip('re:Q', format='.4g'),
                  alt.Tooltip('im:Q', format='.4g')])
     return (sector + dots).properties(height=height, width=height)
+
+
+def cumulative_acceptance(x, accepted, *, x_domain=None, height: int = 230) -> alt.Chart:
+    """Running acceptance rate over the production trajectories, the final value as a rule and the cut as a
+    vertical line (the start of production)."""
+    x = np.asarray(x, float)
+    a = np.asarray(accepted, float)
+    ok = np.isfinite(a)
+    x, a = x[ok], a[ok]
+    rate = np.cumsum(a)/np.arange(1, len(a) + 1)
+    keep = np.unique(np.linspace(0, len(x) - 1, min(len(x), MAX_POINTS)).astype(int))
+    frame = pd.DataFrame({'trajectory': x[keep], 'rate': rate[keep]})
+    xs = alt.Scale(domain=x_domain, nice=False) if x_domain else alt.Scale(zero=False, nice=False)
+    hover = alt.selection_point(nearest=True, on='pointerover', fields=['trajectory'], empty=False,
+                                clear='pointerout')
+    base = alt.Chart(frame).encode(x=alt.X('trajectory:Q', title='trajectory', scale=xs))
+    line = base.mark_line(strokeWidth=2, color=TOKENS['series'][0]).encode(
+        y=alt.Y('rate:Q', title='cumulative acceptance rate', scale=alt.Scale(domain=[0, 1])))
+    rule = base.mark_rule(color=TOKENS['ink2']).encode(
+        opacity=alt.condition(hover, alt.value(0.5), alt.value(0)),
+        tooltip=[alt.Tooltip('trajectory:Q', format=',.0f'), alt.Tooltip('rate:Q', format='.4f',
+                                                                          title='cumulative rate')]).add_params(hover)
+    final = alt.Chart(pd.DataFrame({'y': [rate[-1]]})).mark_rule(color=TOKENS['series'][1], strokeWidth=1.5).encode(
+        y='y:Q')
+    cut = alt.Chart(pd.DataFrame({'x': [x[0]]})).mark_rule(color=TOKENS['ink']).encode(x='x:Q')
+    return alt.layer(line, final, cut, rule).properties(height=height)
+
+
+def across_volumes(frame: pd.DataFrame, value: str, *, title: str, error: str | None = None,
+                   reference: float | None = None, y_domain=None, height: int = 240) -> alt.Chart:
+    """One quantity against L/a at fixed beta: mass by a one-hue ramp (ordered) and by shape, masses side by
+    side within each volume, error bars when given."""
+    masses = sorted(frame['am'].unique())
+    names = [f'{m:g}' for m in masses]
+    frame = frame.assign(mass=frame['am'].map(lambda m: f'{m:g}'))
+    color = alt.Color('mass:N', sort=names, title='am', scale=alt.Scale(domain=names,
+                                                                         range=TOKENS['mass'][-len(names):]))
+    shape = alt.Shape('mass:N', sort=names, title='am')
+    ys = alt.Scale(domain=y_domain, zero=False) if y_domain else alt.Scale(zero=False)
+    x = alt.X('L:O', title='L/a', axis=alt.Axis(labelAngle=0))
+    offset = alt.XOffset('mass:N', sort=names)
+    tips = ['stream:N', alt.Tooltip(f'{value}:Q', format='.6g')] + (
+        [alt.Tooltip(f'{error}:Q', format='.2g', title='error')] if error else [])
+    layers = []
+    if error:
+        bars = frame.assign(_lo=frame[value] - frame[error], _hi=frame[value] + frame[error])
+        layers.append(alt.Chart(bars).mark_rule(strokeWidth=1.5).encode(
+            x=x, xOffset=offset, y=alt.Y('_lo:Q', scale=ys, title=title), y2='_hi:Q', color=color))
+    layers.append(alt.Chart(frame).mark_point(filled=True, size=70, opacity=1).encode(
+        x=x, xOffset=offset, y=alt.Y(f'{value}:Q', scale=ys, title=title), color=color, shape=shape,
+        tooltip=tips))
+    if reference is not None:
+        layers.append(alt.Chart(pd.DataFrame({'y': [reference]})).mark_rule(
+            color=TOKENS['ink2'], strokeDash=[4, 3]).encode(y='y:Q'))
+    return alt.layer(*layers).properties(height=height)

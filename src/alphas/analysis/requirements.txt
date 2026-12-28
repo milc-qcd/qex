@@ -5,3 +5,4 @@ seaborn
 streamlit
 pyerrors
 gvar
+vl-convert-python

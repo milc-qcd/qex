@@ -15,7 +15,10 @@ the same units (configurations) as for the flow observables. Every other estimat
 from __future__ import annotations
 
 import datetime
+import io
 import os
+import re
+import zipfile
 
 import altair as alt
 import numpy as np
@@ -35,6 +38,9 @@ T = ch.TOKENS
 CG = {'light': 'average CG iterations (fermion)', 'middle': 'average CG iterations (middle)',
       'heavy': 'average CG iterations (hasenbusch)'}
 GAUSS_TAIL_4 = 6.334e-5  # P(|Z| > 4)
+TITLE = r'Fermilab Lattice and MILC Collaboration $\boldsymbol{\alpha_{\mathrm{s}}(M_{Z})}$ ensembles'
+INTEGRATOR = {'2MN': '2nd-order Omelyan'}
+NOT_FOUND = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ensemble_not_found.png')
 
 
 def style() -> None:
@@ -53,6 +59,93 @@ def style() -> None:
     div[data-testid="stMetricValue"] {{font-variant-numeric: tabular-nums; letter-spacing: -.01em;}}
     .small {{font-size: .86rem; color: {T['ink2']};}}
     </style>""", unsafe_allow_html=True)
+
+
+# charts shown on this run, for the SVG export (the script reruns top to bottom, so this list is per run)
+_EXPORT: list = []
+_PLACE = ['']
+
+
+def show(chart, name: str | None = None, **kw):
+    _EXPORT.append((_PLACE[0], chart, name))
+    return st.altair_chart(chart, **kw)
+
+
+def _chart_name(spec) -> str:
+    """The first chart or y-axis title found in a Vega-Lite spec."""
+    if isinstance(spec, dict):
+        title = spec.get('title')
+        if isinstance(title, str) and title:
+            return title
+        for channel in ('y', 'x', 'color'):
+            enc = (spec.get('encoding') or {}).get(channel)
+            if isinstance(enc, dict):
+                axis = enc.get('axis') if isinstance(enc.get('axis'), dict) else {}
+                name = enc.get('title') or axis.get('title')
+                if isinstance(name, str) and name:
+                    return name
+        for key in ('layer', 'hconcat', 'vconcat', 'concat'):
+            for part in spec.get(key) or []:
+                name = _chart_name(part)
+                if name:
+                    return name
+    return ''
+
+
+_SPELL = {'Δ': 'Delta', 'χ': 'chi', 'τ': 'tau', 'ρ': 'rho', 'ν': 'nu', 'β': 'beta', 'Γ': 'Gamma', 'σ': 'sigma',
+          'λ': 'lambda', '²': '2', '³': '3', '⁴': '4', '−': '-', '/': '-over-', '.': 'p', '|': ''}
+
+
+def _file_part(text: str) -> str:
+    """A file-name piece: Greek letters spelled out, no periods (decimals as 'p')."""
+    for symbol, word in _SPELL.items():
+        text = text.replace(symbol, word)
+    text = re.sub(r'[^A-Za-z0-9_-]+', '-', text)
+    return re.sub(r'-+', '-', text).strip('-') or 'chart'
+
+
+def svg_zip(charts: list, prefix: str) -> bytes:
+    """Every chart of the page as SVG (vl-convert), in the app's light or dark colors, zipped."""
+    import vl_convert as vlc
+    buffer = io.BytesIO()
+    surface = '#191919' if DARK else '#ffffff'
+    progress = st.sidebar.progress(0.0, 'Rendering SVGs …')
+    with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as archive:
+        for k, (place, chart, label) in enumerate(charts):
+            styled = chart.configure(background=surface, font='sans-serif').configure_axis(
+                labelColor=T['ink2'], titleColor=T['ink2'], gridColor=T['grid'], domainColor=T['axis'],
+                tickColor=T['axis']).configure_legend(labelColor=T['ink2'], titleColor=T['ink2']).configure_view(
+                stroke=None, continuousWidth=640)
+            spec = styled.to_dict()
+            name = '-'.join(part for part in (_file_part(prefix), _file_part(place) if place else '', f'{k + 1:02d}',
+                                              _file_part(label or _chart_name(spec))) if part)
+            archive.writestr(f'{name}.svg', vlc.vegalite_to_svg(spec))
+            progress.progress((k + 1)/len(charts), f'Rendering SVGs … {k + 1}/{len(charts)}')
+    progress.empty()
+    return buffer.getvalue()
+
+
+def export_panel(prefix: str) -> None:
+    """Sidebar: render every chart on this page to SVG and offer them as one zip."""
+    charts = list(_EXPORT)
+    side = st.sidebar
+    side.markdown('### Export')
+    if not charts:
+        side.caption('No charts on this page.')
+        return
+    try:
+        import vl_convert  # noqa: F401
+    except ImportError:
+        side.caption('SVG export needs vl-convert-python (pip install vl-convert-python).')
+        return
+    key = f'svg_{prefix}'
+    if side.button(f'Prepare {len(charts)} SVGs', key=f'prepare_{prefix}', icon=':material/image:',
+                   help='Render every chart on this page (all tabs) to SVG.'):
+        st.session_state[key] = (svg_zip(charts, prefix), datetime.datetime.now().strftime('%H:%M:%S'))
+    if key in st.session_state:
+        data, when = st.session_state[key]
+        side.download_button(f'Download SVGs (zip, {when})', data, file_name=f'{_file_part(prefix)}-svg.zip',
+                             mime='application/zip', key=f'download_{prefix}', icon=':material/download:')
 
 
 # data access (cached)
@@ -332,6 +425,16 @@ def mser_cut(data: dict, series: np.ndarray, every: int):
 
 # tabs
 
+def header(name: str, s: dict) -> str:
+    """'name · mean(error) · τ = tau(error)' as in the history titles (τ per trajectory, Wolff window)."""
+    text = f'**{name}**'
+    if s.get('error') and np.isfinite(s['error']):
+        text += f"  ·  {est.format_value(s['mean'], s['error'])}"
+    if np.isfinite(s.get('tau_trajectories', np.nan)):
+        text += f"  ·  τ = {s['tau_trajectories']:.2f}({s['tau_trajectories_error']:.2f})"
+    return text
+
+
 def tab_overview(data, production, numbers, thermal, every, key) -> None:
     c = data['columns']
     plaquette = 0.5*(c['spatial plaquette'] + c['temporal plaquette'])
@@ -344,8 +447,8 @@ def tab_overview(data, production, numbers, thermal, every, key) -> None:
             continue
         s = series_stats(y[production], every, key) if production.any() else {}
         with (left if i % 2 == 0 else right):
-            st.markdown(f'**{name}**' + (f"  ·  {est.format_value(s['mean'], s['error'])}" if s.get('error') else ''))
-            st.altair_chart(ch.history(numbers, y, thermal, title=name, mean=s.get('mean'), error=s.get('error'),
+            st.markdown(header(name, s))
+            show(ch.history(numbers, y, thermal, title=name, mean=s.get('mean'), error=s.get('error'),
                                        zero=0.0 if name == 'ΔH' else None), width='stretch')
 
 
@@ -354,14 +457,15 @@ def tab_energy(data, production, numbers, thermal, energy, every, key) -> None:
     if energy.get('n', 0) < 8:
         st.info('Too few production trajectories for energy diagnostics.')
         return
+    acceptance_section(data, production, numbers, energy)
     a, b = st.columns([3, 2], gap='large')
     with a:
         st.markdown('#### ΔH history')
-        st.altair_chart(ch.history(numbers, c['dH'], thermal, title='ΔH', mean=energy['mu_stats']['mean'],
+        show(ch.history(numbers, c['dH'], thermal, title='ΔH', mean=energy['mu_stats']['mean'],
                                    error=energy['mu_stats']['error'], zero=0.0), width='stretch')
     with b:
         st.markdown('#### ΔH distribution')
-        st.altair_chart(dh_distribution(c['dH'][production], energy), width='stretch')
+        show(dh_distribution(c['dH'][production], energy), width='stretch')
         st.caption('Bars: production ΔH. Lines: the Gaussian with the measured mean and variance, and the one with '
                    'mean Var/2 that ⟨e^−ΔH⟩ = 1 implies for Gaussian ΔH.')
     cols = st.columns(4)
@@ -371,12 +475,31 @@ def tab_energy(data, production, numbers, thermal, energy, every, key) -> None:
                    f"measured {energy['acceptance']:.1%}", delta_color='off', delta_arrow='off', border=True)
     cols[3].metric('largest |ΔH|', f"{energy['max']:.3g}", border=True)
 
+    dh = c['dH']
+    columns = st.columns(2, gap='medium')
+    for column, (name, y, zero) in zip(columns, (('dH²', dh*dh, None), ('exp(−dH)', np.exp(-dh), 1.0))):
+        s = series_stats(y[production], every, key)
+        with column:
+            st.markdown(header(name, s))
+            show(ch.history(numbers, y, thermal, title=name, mean=s['mean'], error=s.get('error'),
+                                       zero=zero), width='stretch')
+    creutz_section(np.exp(-dh[production]), every, key)
+    ds = c['kinetic-action-change'] + c['gauge-action-change'] + c['fermion-action-change']
+    if np.isfinite(ds[production]).any():
+        y = ds*np.exp(-dh)
+        s = series_stats(y[production], every, key)
+        st.markdown(header('dS exp(−dH)', s))
+        show(ch.history(numbers, y, thermal, title='dS exp(−dH)', mean=s['mean'], error=s.get('error')),
+                        width='stretch')
+        st.caption('The change in the action weighted by the Boltzmann factor should be Gaussian '
+                   '(dS = kinetic + gauge + fermion change over the trajectory).')
+
     st.markdown('#### Energy budget per trajectory')
     budget = energy_budget(data, production)
     if budget is not None:
         left, right = st.columns([3, 2], gap='large')
         with left:
-            st.altair_chart(ch.bars(budget, 'term', 'sd', title='standard deviation of the change over a trajectory',
+            show(ch.bars(budget, 'term', 'sd', title='standard deviation of the change over a trajectory',
                                     log=True), width='stretch')
         with right:
             st.dataframe(budget.style.format({'mean': '{:+.4g}', 'sd': '{:.4g}', 'corr with ΔH': '{:+.3f}'}),
@@ -386,7 +509,7 @@ def tab_energy(data, production, numbers, thermal, energy, every, key) -> None:
                    'error.')
 
     st.markdown('#### Creutz equality as statistics accumulate')
-    st.altair_chart(creutz_running(c['dH'][production], every, key), width='stretch')
+    show(creutz_running(c['dH'][production], every, key), width='stretch')
     st.caption('Mean of e^−ΔH over the first n production trajectories with its production error.')
 
     st.markdown('#### Explicit reversibility checks')
@@ -403,6 +526,196 @@ def tab_energy(data, production, numbers, thermal, energy, every, key) -> None:
         st.markdown('<div class="small">No reversibility checks in these logs. Runs with "reversibility-check": '
                     '{"frequency": N} in their JSON input report them, and the catalogue picks them up.</div>',
                     unsafe_allow_html=True)
+
+
+def acceptance_section(data, production, numbers, energy) -> None:
+    """Cumulative acceptance rate over production and the acceptance predictions."""
+    c = data['columns']
+    acc = c['acceptance'][production]
+    if not np.isfinite(acc).any():
+        return
+    rate = float(np.nanmean(acc))
+    st.markdown(f'#### Acceptance  ·  acceptance rate = {rate:.4f}')
+    domain = [float(np.nanmin(numbers)), float(np.nanmax(numbers))] if len(numbers) else None
+    show(ch.cumulative_acceptance(numbers[production], acc, x_domain=domain), width='stretch')
+    dh = c['dH'][production]
+    dh = dh[np.isfinite(dh)]
+    p_dh2 = float(erfc(np.sqrt(np.mean(dh*dh)/8.0)))
+    left, right = st.columns(2, gap='large')
+    with left:
+        st.markdown('Cumulative acceptance rate (blue) from the start of production (black line); its last value '
+                    '(orange) is quoted as the acceptance rate. From Creutz\'s equality, the predicted acceptance '
+                    'rate (on large volumes) is')
+        st.latex(r'P \approx \mathrm{erfc}\bigg[\Big(\tfrac{1}{8}\big\langle \mathrm{d}\mathcal{H}^2 '
+                 r'\big\rangle\Big)^{1/2}\bigg]'
+                 rf'= {100*p_dh2:.1f}\%,')
+        st.latex(r'P \approx \mathrm{erfc}\Big[\tfrac{1}{2}\big\langle \mathrm{d}\mathcal{H}'
+                 r'\big\rangle^{1/2}\Big]'
+                 rf'= {100*energy["acceptance_predicted"]:.1f}\%')
+    with right:
+        st.markdown('The average acceptance rate is')
+        st.latex(r'P = \big\langle \min\!\big(1, e^{-\mathrm{d}\mathcal{H}}\big) \big\rangle'
+                 rf'= {100*energy["acceptance_metropolis"]:.1f}\%')
+        st.markdown(f'against the measured {100*rate:.1f}%.')
+
+
+def _bootstrap_means(x: np.ndarray, resamples: int, seed: int = 20261228) -> np.ndarray:
+    """Means of independent resamples with replacement (chunked so memory stays near 16 MB)."""
+    rng = np.random.default_rng(seed)
+    n = len(x)
+    out = np.empty(resamples)
+    chunk = max(1, int(2_000_000//max(n, 1)))
+    for start in range(0, resamples, chunk):
+        m = min(chunk, resamples - start)
+        out[start:start + m] = x[rng.integers(0, n, size=(m, n))].mean(1)
+    return out
+
+
+@st.cache_data(show_spinner=False, max_entries=256)
+def bootstrap_distribution(x: np.ndarray, resamples: int = 5000) -> np.ndarray:
+    return _bootstrap_means(np.asarray(x, float), resamples)
+
+
+@st.cache_data(show_spinner=False, max_entries=256)
+def creutz_cut_scan(w: np.ndarray, every: int, key: tuple, resamples: int = 1000) -> pd.DataFrame:
+    """⟨exp(−dH)⟩ after removing the first `cut` production trajectories, cut = 0, 250, ..., n − 500, with
+    the bootstrap error (independent resampling) and the production error."""
+    rows = []
+    for cut in range(0, len(w) - 500, 250):
+        tail = w[cut:]
+        boot = _bootstrap_means(tail, resamples)
+        s = series_stats(tail, every, key)
+        rows.append({'cut': cut, 'mean': float(tail.mean()), 'bootstrap': float(boot.std(ddof=1)),
+                     'production': s.get('error', np.nan)})
+    return pd.DataFrame(rows)
+
+
+def creutz_section(w: np.ndarray, every: int, key: tuple) -> None:
+    w = w[np.isfinite(w)]
+    if len(w) < 16:
+        return
+    boot = bootstrap_distribution(w)
+    s = series_stats(w, every, key)
+    st.markdown("#### Creutz's equality")
+    st.markdown('In the infinite-statistics limit')
+    st.latex(r'\big\langle \exp(-\mathrm{d}\mathcal{H}) \big\rangle = 1,')
+    st.markdown(f"sometimes referred to as Creutz's equality. We get: "
+                f"**{est.format_value(float(boot.mean()), float(boot.std(ddof=1)))}** (bootstrap, independent "
+                f"resampling) and **{est.format_value(s['mean'], s.get('error', np.nan))}** (production error).")
+    left, right = st.columns(2, gap='large')
+    with left:
+        counts, edges = np.histogram(boot, bins=25)
+        frame = pd.DataFrame({'lo': edges[:-1], 'hi': edges[1:], 'frequency': counts, 'zero': 0})
+        show(alt.Chart(frame).mark_rect(color=T['series'][0], opacity=0.8).encode(
+            x=alt.X('lo:Q', title='exp(−dH) (bootstrap mean)', scale=alt.Scale(zero=False)), x2='hi:Q',
+            y=alt.Y('zero:Q', title='frequency'), y2='frequency:Q',
+            tooltip=[alt.Tooltip('lo:Q', format='.5f'), alt.Tooltip('hi:Q', format='.5f'), 'frequency:Q'])
+            .properties(height=230, title='Bootstrap distribution'), width='stretch')
+    with right:
+        if len(w) > 1500:
+            scan = creutz_cut_scan(w, every, key)
+            kind = st.segmented_control('Error', ['bootstrap', 'production'], default='bootstrap',
+                                        key='creutz_error') or 'bootstrap'
+            scan = scan.assign(lo=scan['mean'] - scan[kind], hi=scan['mean'] + scan[kind])
+            base = alt.Chart(scan).encode(x=alt.X('cut:Q', title='additional cut (production trajectories)'))
+            chart = alt.layer(
+                base.mark_rule(color=T['series'][0], strokeWidth=1.5).encode(
+                    y=alt.Y('lo:Q', title='mean exp(−dH)', scale=alt.Scale(zero=False)), y2='hi:Q'),
+                base.mark_point(filled=True, size=50, color=T['series'][0]).encode(
+                    y='mean:Q', tooltip=['cut:Q', alt.Tooltip('mean:Q', format='.5f'),
+                                         alt.Tooltip(f'{kind}:Q', format='.2g', title='error')]),
+                alt.Chart(pd.DataFrame({'y': [1.0]})).mark_rule(color=T['ink2'], strokeDash=[4, 3]).encode(y='y:Q'))
+            show(chart.properties(height=230), width='stretch')
+        else:
+            st.markdown('<div class="small">The scan over additional cuts needs more than 1500 production '
+                        'trajectories.</div>', unsafe_allow_html=True)
+
+
+def tab_actions(data, production, numbers, thermal, every, key) -> None:
+    """Kinetic, gauge and fermion actions and their changes weighted by exp(−dH)."""
+    c = data['columns']
+    weight = np.exp(-c['dH'])
+    blocks = (('Kinetic action information', 'kinetic-action', 'P²', 'kinetic-action-change', 'dP² exp(−dH)'),
+              ('Gauge action information', 'gauge-action', 'S_g', 'gauge-action-change', 'dS_g exp(−dH)'),
+              ('Fermion action information', 'fermion-action', 'S_f', 'fermion-action-change', 'dS_f exp(−dH)'))
+    for heading, value, label, change, change_label in blocks:
+        st.markdown(f'#### {heading}')
+        left, right = st.columns(2, gap='medium')
+        for column, name, y in ((left, label, c[value]), (right, change_label, c[change]*weight)):
+            with column:
+                if not np.isfinite(y).any():
+                    st.markdown(f'<div class="small">{name}: not in these logs.</div>', unsafe_allow_html=True)
+                    continue
+                s = series_stats(y[production], every, key) if production.any() else {}
+                st.markdown(header(name, s))
+                show(ch.history(numbers, y, thermal, title=name, mean=s.get('mean'),
+                                           error=s.get('error')), width='stretch')
+    factors = c.get('fermion-factor-actions')
+    if factors is not None and np.isfinite(factors).any():
+        st.markdown('#### Fermion action per pseudofermion factor')
+        names = factor_labels(data['meta'], factors.shape[1])
+        left, right = st.columns(2, gap='medium')
+        for j in range(factors.shape[1]):
+            y = factors[:, j]
+            if not np.isfinite(y).any():
+                continue
+            s = series_stats(y[production], every, key) if production.any() else {}
+            with (left if j % 2 == 0 else right):
+                st.markdown(header(names[j], s))
+                show(ch.history(numbers, y, thermal, title=names[j], mean=s.get('mean'),
+                                           error=s.get('error')), width='stretch')
+
+
+HISQ_ACTION = """- plaquette coefficient: 1
+- rectangle coefficent: -1/20
+- tadpole: 1
+- fat7 (level 1)
+  - one link: 1/8
+  - three link: 1/16
+  - five link: 1/64
+  - seven link: 1/384
+  - lepage: 0.0
+- fat7 (level 2)
+  - one link: 1
+  - three link: 1/16
+  - five link: 1/64
+  - seven link: 1/384
+  - lepage: -1/8
+- naik: -1/24
+- unitary projection: Cayley-Hamilton"""
+
+
+def sidebar_summary(stream: ens.Stream, data: dict, production: np.ndarray) -> None:
+    meta = data['meta']
+    running = meta.get('running')
+    running = 'unknown (catalogued without a Slurm queue)' if running is None else running
+    when = datetime.datetime.fromtimestamp(os.path.getmtime(stream.path))
+    hmc = meta.get('hmc') or {}
+    fermion = meta.get('fermion') or {}
+    gauge = meta.get('gauge') or {}
+    action = meta.get('action') or {}
+    name = lambda code: INTEGRATOR.get(code, code)
+    lines = ['## Summary', f'- configurations: {int(production.sum())}', f'- running: {running}',
+             f'- last update: {when}', '', '## Molecular Dynamics',
+             f"- trajectory length: {hmc.get('trajectory-length', '?')}"]
+    if 'levels' in fermion:
+        for j, level in enumerate(fermion['levels']):
+            fields = ', '.join('det[' + '/'.join(f'{m:g}' for m in f['masses']) + ']' for f in level['factors'])
+            lines += [f'- outer integrator (level {j})', f'  - fields: {fields}',
+                      f"  - algorithm: {name(level.get('integrator', '?'))}", f"  - steps: {level.get('steps', '?')}"]
+    else:
+        lines += ['- outer integrator', '  - fields: fermion and Hasenbusch',
+                  f"  - algorithm: {name(fermion.get('integrator', '?'))}", f"  - steps: {fermion.get('steps', '?')}"]
+    lines += ['- inner integrator', '  - fields: gauge', f"  - algorithm: {name(gauge.get('integrator', '?'))}",
+              f"  - steps: {gauge.get('steps', '?')}*", '', '## Action']
+    if 'hasenbusch-mass' in action:
+        lines.append(f"- Hasenbusch mass: {action['hasenbusch-mass']}")
+    if stream.action == 'HISQ':
+        lines.append(HISQ_ACTION)
+    else:
+        lines += [f'- {k}: {v}' for k, v in action.items()]
+    lines += ['', '--------', '', '*per outer integrator gauge field update']
+    st.sidebar.markdown('\n'.join(lines))
 
 
 def dh_distribution(dh: np.ndarray, energy: dict) -> alt.Chart:
@@ -491,7 +804,7 @@ def tab_solvers(data, production, numbers, thermal, every, key) -> None:
             points, envelope = ch._decimate(numbers, y, np.where(thermal, 't', 'p'))
             frames.append(points.assign(factor=name))
         frame = pd.concat(frames)
-        st.altair_chart(ch.lines(frame, 'x', 'y', 'factor', title_x='trajectory', title_y='CG iterations per solve',
+        show(ch.lines(frame, 'x', 'y', 'factor', title_x='trajectory', title_y='CG iterations per solve',
                                  log_y=True, height=260), width='stretch')
         rows = []
         for name, y in present:
@@ -505,7 +818,7 @@ def tab_solvers(data, production, numbers, thermal, every, key) -> None:
     with a:
         if r2 is not None and np.isfinite(r2).any():
             st.markdown('#### Largest final r² of the MD solves')
-            st.altair_chart(ch.history(numbers, np.log10(r2), thermal, title='log₁₀ r²', hist=False),
+            show(ch.history(numbers, np.log10(r2), thermal, title='log₁₀ r²', hist=False),
                             width='stretch')
             st.caption('Per trajectory, the largest final squared residual of the force solves: the solver '
                        'tolerance that bounds the reversibility of the integration.')
@@ -514,7 +827,7 @@ def tab_solvers(data, production, numbers, thermal, every, key) -> None:
     with b:
         if seconds is not None and np.isfinite(seconds).any():
             st.markdown('#### Wall time per trajectory')
-            st.altair_chart(ch.history(numbers, seconds/60, thermal, title='minutes', hist=False), width='stretch')
+            show(ch.history(numbers, seconds/60, thermal, title='minutes', hist=False), width='stretch')
             if solver is not None and np.isfinite(solver).any():
                 share = np.nanmedian(solver[production]/seconds[production]) if production.any() else np.nan
                 st.caption(f'Molecular-dynamics solves take {share:.0%} of the wall time (median).')
@@ -525,6 +838,17 @@ def tab_solvers(data, production, numbers, thermal, every, key) -> None:
             cost = 2*s['tau_trajectories']*np.nanmedian(seconds[production])/3600
             st.markdown(f'<div class="small">Wall time per statistically independent plaquette measurement '
                         f'(2τ_int trajectories): <b>{cost:.2f} h</b>.</div>', unsafe_allow_html=True)
+    light = c.get(CG['light'])
+    if light is not None and np.isfinite(light).any():
+        st.markdown('#### Long-range thermalization and autocorrelation')
+        s = series_stats(light[production], every, key) if production.any() else {}
+        st.markdown(header('avg CG itns per traj (fermion)', s))
+        show(ch.history(numbers, light, thermal, title='avg CG itns per traj (fermion)',
+                                   mean=s.get('mean'), error=s.get('error'), height=300), width='stretch')
+        st.caption('The average number of conjugate gradient iterations per trajectory is correlated with the chiral '
+                   'condensate, as it is directly related to the condition number of the Dirac operator. As a '
+                   'fermionic HMC observable, it is useful for measuring long-distance thermalization and '
+                   'autocorrelations.')
 
 
 OBSERVABLES = {
@@ -548,7 +872,7 @@ def tab_observables(data, production, numbers, thermal, every, key) -> None:
     s = series_stats(y[production], every, key) if production.any() else {}
     left, right = st.columns([5, 2], gap='large')
     with left:
-        st.altair_chart(ch.history(numbers, y, thermal, title=name, mean=s.get('mean'), error=s.get('error'),
+        show(ch.history(numbers, y, thermal, title=name, mean=s.get('mean'), error=s.get('error'),
                                    height=300), width='stretch')
     with right:
         if s.get('error'):
@@ -558,14 +882,19 @@ def tab_observables(data, production, numbers, thermal, every, key) -> None:
     st.markdown('#### Center sector: temporal Polyakov loop')
     left, right = st.columns(2, gap='large')
     with left:
-        st.altair_chart(ch.complex_plane(c['Re[temporal Polyakov loop]'][production],
+        show(ch.complex_plane(c['Re[temporal Polyakov loop]'][production],
                                          c['Im[temporal Polyakov loop]'][production], numbers[production],
                                          title='P (temporal)', height=300), width='content')
     with right:
-        st.altair_chart(ch.complex_plane(c['Re[spatial Polyakov loop]'][production],
+        show(ch.complex_plane(c['Re[spatial Polyakov loop]'][production],
                                          c['Im[spatial Polyakov loop]'][production], numbers[production],
                                          title='P (spatial)', height=300), width='content')
     st.caption('Dashed rays: the Z₃ directions 0°, ±120°. Color: Monte Carlo time.')
+    st.markdown('Autocorrelation times from the $\\Gamma$-method, as implemented in '
+                '[pyerrors](https://github.com/fjosw/pyerrors) (reimplemented in estimators.py); errors are the '
+                'production errors (see the Error analysis tab).\n'
+                '- pyerrors: https://doi.org/10.1016/j.cpc.2023.108750\n'
+                '- $\\Gamma$-method: https://doi.org/10.1016/S0010-4655(03)00467-3')
 
 
 def tab_flow(stream, every, key) -> None:
@@ -593,7 +922,7 @@ def tab_flow(stream, every, key) -> None:
                                     'hi': mean + np.sqrt(var), 'observable': obs}))
     frame = pd.concat(frames)
     st.markdown('#### t²E(t)')
-    st.altair_chart(ch.lines(frame, 't', 'value', 'observable', title_x='t/a²', title_y='t² E', band=('lo', 'hi'),
+    show(ch.lines(frame, 't', 'value', 'observable', title_x='t/a²', title_y='t² E', band=('lo', 'hi'),
                              rules=[(2.0, 'production window'), (10.0, '')], height=300), width='stretch')
     st.caption(('Error bands: production (slow-mode tiered Bartlett with error of error). ' if cal else
                 'Error bands: tier-lag Bartlett (toolkit not found, so no production correction). ') +
@@ -609,7 +938,7 @@ def tab_flow(stream, every, key) -> None:
     s = series_stats(y, 1, key)
     left, right = st.columns([5, 2], gap='large')
     with left:
-        st.altair_chart(ch.history(numbers.astype(float), y, np.zeros(n, bool), title=f't²E({at:g})',
+        show(ch.history(numbers.astype(float), y, np.zeros(n, bool), title=f't²E({at:g})',
                                    mean=s['mean'], error=s.get('error'), unit='configuration', height=260),
                         width='stretch')
     with right:
@@ -628,14 +957,14 @@ def tab_flow(stream, every, key) -> None:
                          'hi': g.tau + g.tau_error})
     left, right = st.columns(2, gap='large')
     with left:
-        st.altair_chart(ch.lines(rows, 't', 'τ_int (configurations)', title_x='t/a²', title_y='τ_int (configurations)',
+        show(ch.lines(rows, 't', 'τ_int (configurations)', title_x='t/a²', title_y='τ_int (configurations)',
                                  band=('lo', 'hi'), height=230), width='stretch')
     with right:
         if p is not None:
             frame = pd.concat([pd.DataFrame({'t': tt, 'factor': 1/p.deficit, 'term': '1/deficit (slow mode)'}),
                                pd.DataFrame({'t': tt, 'factor': p.error_of_error, 'term': 'F (error of error)'}),
                                pd.DataFrame({'t': tt, 'factor': p.error_of_error/p.deficit, 'term': 'total'})])
-            st.altair_chart(ch.lines(frame, 't', 'factor', 'term', title_x='t/a²',
+            show(ch.lines(frame, 't', 'factor', 'term', title_x='t/a²',
                                      title_y='variance multiplier over tier Bartlett', height=230), width='stretch')
 
     st.markdown('#### Correlations between flow times (production covariance of the means)')
@@ -647,7 +976,7 @@ def tab_flow(stream, every, key) -> None:
         corr = cov/np.outer(sd, sd)
         left, right = st.columns([3, 2], gap='large')
         with left:
-            st.altair_chart(ch.heatmap(corr, t[sel], title='t/a²', height=300), width='stretch')
+            show(ch.heatmap(corr, t[sel], title='t/a²', height=300), width='stretch')
         with right:
             eig = np.sort(np.linalg.eigvalsh(corr))[::-1]
             resolved = eig > 1e-13*eig[0]
@@ -665,7 +994,7 @@ def tab_flow(stream, every, key) -> None:
             st.metric('Effective samples / dimension', f'{n_eff:.0f} / {p_dim}',
                       'N_eff = N/(2 τ_max)', delta_color='off', delta_arrow='off', border=True)
             frame = pd.DataFrame({'rank': np.arange(1, p_dim + 1)[resolved], 'eigenvalue': eig[resolved]})
-            st.altair_chart(ch.lines(frame, 'rank', 'eigenvalue', title_x='eigenvalue rank',
+            show(ch.lines(frame, 'rank', 'eigenvalue', title_x='eigenvalue rank',
                                      title_y='correlation eigenvalue', log_y=True, points=True, height=180),
                             width='stretch')
             st.caption(f'Eigenvalues of the correlation matrix (those above rounding). With N_eff = {n_eff:.0f} '
@@ -673,12 +1002,14 @@ def tab_flow(stream, every, key) -> None:
                        f'(Marchenko–Pastur edge); each eigenvalue carries a relative error of order '
                        f'√(2/N_eff) = {np.sqrt(2/max(n_eff, 1)):.2f}.')
 
+    covariance_error_section(flow, obs)
+
     st.markdown('#### Topological charge at the largest flow time')
     q = flow['Q'][:, -1]
     sq = series_stats(q, 1, key)
     left, right = st.columns([5, 2], gap='large')
     with left:
-        st.altair_chart(ch.history(numbers.astype(float), q, np.zeros(n, bool), title=f'Q (t/a² = {t[-1]:g})',
+        show(ch.history(numbers.astype(float), q, np.zeros(n, bool), title=f'Q (t/a² = {t[-1]:g})',
                                    unit='configuration', zero=0.0, height=230), width='stretch')
     with right:
         q2 = series_stats(q*q, 1, key)
@@ -691,6 +1022,88 @@ def tab_flow(stream, every, key) -> None:
         st.metric('τ_int(Q) (configurations)', f"{sq.get('tau', np.nan):.1f}", f"± {sq.get('tau_error', np.nan):.1f}",
                   delta_color='off', delta_arrow='off', border=True)
         st.metric('χ_top a⁴', f"{q2['mean']/vol:.3g}", border=True)
+
+
+def covariance_error_section(flow, obs: str) -> None:
+    """Sampling error of the Bartlett covariance of the means under its fixed-b law (toolkit
+    covariance_uncertainty), for a chosen domain of flow observables."""
+    t = flow['t']
+    n = flow['E']['plaquette'].shape[0]
+    st.markdown('#### Error on the covariance (fixed-b law of the Bartlett estimate)')
+    lag = est.lag_for(n)
+    if n < 2*(lag + 1):
+        st.markdown('<div class="small">Too few configurations for the covariance diagnostics.</div>',
+                    unsafe_allow_html=True)
+        return
+    times = t[(t >= 2.0) & (t <= min(10.0, t[-1]) + 1e-9) & (np.rint(t*10) % 5 == 0)]
+    fixed = [x for x in (4.0, 6.0, 8.0) if x <= t[-1] + 1e-9]
+    names = list(flow['E'])
+    domains = {f'{obs}, t/a² = 2, 2.5, …, {times[-1]:g}': [(obs, x) for x in times],
+               f"{', '.join(names)} at t/a² = {', '.join(f'{x:g}' for x in fixed)}": [(o, x) for o in names
+                                                                                        for x in fixed]}
+    choice = st.segmented_control('Domain', list(domains), default=list(domains)[0], key='cov_domain') \
+        or list(domains)[0]
+    coords = domains[choice]
+    index = {x: int(np.argmin(np.abs(t - x))) for _, x in coords}
+    values = np.column_stack([ens.t2e(flow, o)[:, index[x]] for o, x in coords])
+    labels = [f'{x:g}' if choice == list(domains)[0] else f'{o[0]} {x:g}' for o, x in coords]
+    d = values.shape[1]
+    law = est.fixed_b(n, lag)
+    inflation = est.chi2_inflation(n, lag, d)
+    cols = st.columns(4)
+    cols[0].metric('Bandwidth ratio b', f'{law.b:.3f}', f'lag {lag}, N = {n}', delta_color='off',
+                   delta_arrow='off', border=True)
+    cols[1].metric('Degrees of freedom ν', f'{law.dof:.1f}', f'dimension d = {d}', delta_color='off',
+                   delta_arrow='off', border=True,
+                   help='Equivalent degrees of freedom (Σλ)²/Σλ² of the Bartlett estimate under the fixed-b law.')
+    cols[2].metric('Relative error of a variance', f'{np.sqrt(2/law.dof):.0%}',
+                   f'of an error ≈ {1/np.sqrt(2*law.dof):.0%}', delta_color='off', delta_arrow='off', border=True)
+    corr_infl = inflation[d - 1]
+    cols[3].metric('E[χ²]/d, correlated', f'{corr_infl:.2f}' if np.isfinite(corr_infl) else 'singular',
+                   f'uncorrelated: {inflation[0]:.2f} per term', delta_color='off', delta_arrow='off', border=True,
+                   help='Expected χ²/d when the fit uses this estimated covariance of the d points, from draws of the '
+                        'fixed-b law; d = 1 gives the factor for each term of an uncorrelated fit.')
+    covariance = est.bartlett_covariance(values, lag)
+    draws = est.covariance_draws(covariance, n, lag)
+    sd = np.sqrt(np.einsum('rii->ri', draws))
+    corr_draws = draws/(sd[:, :, None]*sd[:, None, :])
+    sd0 = np.sqrt(np.diag(covariance))
+    corr = covariance/np.outer(sd0, sd0)
+    left, right = st.columns(2, gap='large')
+    with left:
+        spread = corr_draws.std(0)
+        show(ch.heatmap(spread, labels, title='t/a²' if choice == list(domains)[0] else 'observable, t/a²',
+                                   diverging=False, height=300), name='SD of the correlation coefficients',
+             width='stretch')
+        st.caption('Standard deviation of each correlation coefficient under the fixed-b law.')
+    with right:
+        measured = np.sort(np.linalg.eigvalsh(corr))[::-1]
+        drawn = np.sort(np.linalg.eigvalsh(corr_draws), axis=1)[:, ::-1]
+        keep = measured > 1e-13*measured[0]
+        rank = np.arange(1, d + 1)[keep]
+        lo, mid, hi = np.quantile(drawn[:, keep], [0.16, 0.5, 0.84], axis=0)
+        frame = pd.concat([
+            pd.DataFrame({'rank': rank, 'eigenvalue': measured[keep], 'lo': measured[keep], 'hi': measured[keep],
+                          'curve': 'measured'}),
+            pd.DataFrame({'rank': rank, 'eigenvalue': np.clip(mid, 1e-300, None), 'lo': np.clip(lo, 1e-300, None),
+                          'hi': np.clip(hi, 1e-300, None), 'curve': 'fixed-b draws'})])
+        show(ch.lines(frame, 'rank', 'eigenvalue', 'curve', title_x='eigenvalue rank',
+                                 title_y='correlation eigenvalue', band=('lo', 'hi'), log_y=True, points=True,
+                                 height=300), width='stretch')
+        st.caption('Correlation eigenvalues: the estimate, and the median and 16–84% band when the estimate is '
+                   'redrawn from the fixed-b law around itself (plug-in). Ranks whose band spans decades are not '
+                   'determined by the data.')
+    frame = pd.DataFrame({'d': np.arange(1, d + 1), 'inflation': inflation})
+    chart = ch.lines(frame.dropna(), 'd', 'inflation', title_x='number of correlated points d',
+                     title_y='E[χ²]/d', log_y=True, points=True, height=220)
+    show(chart + alt.Chart(pd.DataFrame({'y': [1.0]})).mark_rule(color=T['ink2'], strokeDash=[4, 3])
+                    .encode(y='y:Q'), width='stretch')
+    st.caption(f'Expected χ²/d of a fit that uses the estimated covariance of d points (d = 1: each term of an '
+               f'uncorrelated fit). The fixed-b law depends only on N = {n} and the lag {lag} (toolkit '
+               'covariance_uncertainty: '
+               'Kiefer & Vogelsang 2005; Sun 2014). The production variance multiplies the Bartlett estimate by '
+               'F/deficit per point; those factors do not change correlations, so this describes the sampling '
+               'error of the covariance itself.')
 
 
 def tab_errors(stream, data, production, numbers, every, key) -> None:
@@ -729,7 +1142,7 @@ def tab_errors(stream, data, production, numbers, every, key) -> None:
     left, right = st.columns([3, 2], gap='large')
     with left:
         st.markdown('#### Error of the mean by estimator')
-        st.altair_chart(ch.bars(frame, 'estimator', 'error', title='error of the mean', fmt='.3g'), width='stretch')
+        show(ch.bars(frame, 'estimator', 'error', title='error of the mean', fmt='.3g'), width='stretch')
     with right:
         st.dataframe(frame.style.format({'error': '{:.3g}', 'ratio to naive': '{:.2f}'}), hide_index=True,
                      width='stretch')
@@ -745,6 +1158,15 @@ def tab_errors(stream, data, production, numbers, every, key) -> None:
             cols[0].metric('Slow-mode deficit d', f"{s['deficit']:.3f}", 'variance ÷ d', delta_color='off', delta_arrow='off', border=True)
             cols[1].metric('Error of error F', f"{s['error_of_error']:.2f}", 'variance × F', delta_color='off', delta_arrow='off',
                            border=True)
+        law = est.fixed_b(len(x), int(s['lag']))
+        cols = st.columns(2)
+        cols[0].metric('Bartlett degrees of freedom ν', f'{law.dof:.1f}', f'b = (lag+1)/N = {law.b:.3f}',
+                       delta_color='off', delta_arrow='off', border=True,
+                       help='Equivalent degrees of freedom of the tier-lag Bartlett variance under its fixed-b '
+                            'sampling law (Kiefer & Vogelsang 2005; Sun 2014), as in the toolkit.')
+        cols[1].metric('Relative error of the variance', f'{np.sqrt(2/law.dof):.0%}',
+                       f'of the error ≈ {1/np.sqrt(2*law.dof):.0%}', delta_color='off', delta_arrow='off',
+                       border=True, help='√(2/ν): sampling error of the Bartlett variance itself.')
 
     st.markdown('#### Window and bandwidth scans')
     lags, var = est.bandwidth_scan(x, min(len(x)//3, 400))
@@ -759,7 +1181,7 @@ def tab_errors(stream, data, production, numbers, every, key) -> None:
     scan.append(pd.DataFrame({'window': w, 'error': gamma_err, 'estimator': 'Γ method (W)'}).iloc[:max(lags)])
     left, right = st.columns(2, gap='large')
     with left:
-        st.altair_chart(ch.lines(pd.concat(scan).dropna(), 'window', 'error', 'estimator',
+        show(ch.lines(pd.concat(scan).dropna(), 'window', 'error', 'estimator',
                                  title_x='lag / batch / window (configurations)', title_y='error of the mean',
                                  log_x=True, rules=[(s['lag'], 'tier lag'), (int(s['window']), 'Wolff W')],
                                  height=260), width='stretch')
@@ -774,7 +1196,7 @@ def tab_errors(stream, data, production, numbers, every, key) -> None:
                                         'curve': f'model: f = {cal.slow_share:g}, τ_s = {cal.slow_time:g}'}))
             frames.append(pd.DataFrame({'lag': k, 'ρ': est.slow_mode_rho(s['tau'], 0.0, 1.0, k),
                                         'curve': 'model without slow mode'}))
-        st.altair_chart(ch.lines(pd.concat(frames), 'lag', 'ρ', 'curve', title_x='lag (configurations)',
+        show(ch.lines(pd.concat(frames), 'lag', 'ρ', 'curve', title_x='lag (configurations)',
                                  title_y='normalized autocorrelation ρ', height=260), width='stretch')
         st.caption('Measured autocorrelation against the production model: a fast exponential with this history\'s '
                    'own Wolff time plus the calibrated slow component.')
@@ -792,7 +1214,7 @@ def tab_errors(stream, data, production, numbers, every, key) -> None:
     chart = ch.lines(frame, 'configurations', 'mean', title_x=f'first n {unit}', title_y='mean', band=('lo', 'hi'),
                      log_x=True, height=240)
     final = pd.DataFrame({'y': [s['mean']]})
-    st.altair_chart(chart + alt.Chart(final).mark_rule(color=T['ink2'], strokeDash=[4, 3]).encode(y='y:Q'),
+    show(chart + alt.Chart(final).mark_rule(color=T['ink2'], strokeDash=[4, 3]).encode(y='y:Q'),
                     width='stretch')
     st.caption('The mean of the first n configurations with its error. Errors that describe the data keep the '
                'running mean within its band of the final value (dashed) as configurations are added.')
@@ -825,9 +1247,12 @@ def tab_provenance(stream, data) -> None:
 
 def ensemble_page() -> None:
     style()
+    st.markdown(f'### {TITLE}')
     stream = pick_stream()
     if stream is None:
         st.error(f'No catalogue files (*-info.json) in {ens.DATA_DIR}.')
+        if os.path.exists(NOT_FOUND):
+            st.image(NOT_FOUND)
         return
     data = stream_data(stream)
     meta = data['meta']
@@ -846,6 +1271,7 @@ def ensemble_page() -> None:
         key = calibration_key()
     thermal = thermalization_mask(data, cut)
     production = ~thermal
+    sidebar_summary(stream, data, production)
     hero(stream, data)
     if not production.any():
         st.warning('Every trajectory of this stream is marked as thermalization (no cut file, or a cut beyond the '
@@ -855,23 +1281,34 @@ def ensemble_page() -> None:
     kpis(stream, data, production, energy, key, every)
     statuses(stream, data, production, energy, every, key)
     st.space('small')
-    tabs = st.tabs(['Overview', 'Energy & reversibility', 'Solvers & cost', 'Observables', 'Gradient flow',
-                    'Error analysis', 'Provenance'])
+    tabs = st.tabs(['Overview', 'Energy & reversibility', 'Actions', 'Solvers & cost', 'Observables',
+                    'Gradient flow', 'Error analysis', 'Provenance'])
     with tabs[0]:
+        _PLACE[0] = 'overview'
         tab_overview(data, production, numbers, thermal, every, key)
     with tabs[1]:
+        _PLACE[0] = 'energy'
         tab_energy(data, production, numbers, thermal, energy, every, key)
     with tabs[2]:
-        tab_solvers(data, production, numbers, thermal, every, key)
+        _PLACE[0] = 'actions'
+        tab_actions(data, production, numbers, thermal, every, key)
     with tabs[3]:
-        tab_observables(data, production, numbers, thermal, every, key)
+        _PLACE[0] = 'solvers'
+        tab_solvers(data, production, numbers, thermal, every, key)
     with tabs[4]:
-        tab_flow(stream, every, key)
+        _PLACE[0] = 'observables'
+        tab_observables(data, production, numbers, thermal, every, key)
     with tabs[5]:
+        _PLACE[0] = 'flow'
+        tab_flow(stream, every, key)
+    with tabs[6]:
+        _PLACE[0] = 'errors'
         if production.any():
             tab_errors(stream, data, production, numbers, every, key)
-    with tabs[6]:
+    with tabs[7]:
+        _PLACE[0] = 'provenance'
         tab_provenance(stream, data)
+    export_panel(stream.name + ('' if cut is None else f'-cut{cut}'))
 
 
 @st.cache_data(show_spinner=False, max_entries=1024)
@@ -907,6 +1344,7 @@ def stream_summary(path: str, mtime: int, key: tuple) -> dict:
 
 def overview_page() -> None:
     style()
+    st.markdown(f'### {TITLE}')
     st.markdown('<div class="hero"><div class="eyebrow">All streams</div><div class="title">Ensemble overview</div>'
                 '<div class="meta">Every catalogued ensemble and fork, production trajectories only.</div></div>',
                 unsafe_allow_html=True)
@@ -955,9 +1393,79 @@ def overview_page() -> None:
             shape=alt.Shape('mass:N', title=None),
             tooltip=['stream', 'L', 'β', 'am', alt.Tooltip('acceptance:Q', format='.1%'),
                      alt.Tooltip('⟨ΔH⟩:Q', format='.4f'), alt.Tooltip('predicted acceptance:Q', format='.1%')])
-        st.altair_chart((theory + points).properties(height=380), width='stretch')
+        show((theory + points).properties(height=380), width='stretch')
         st.caption('Dashed: erfc(√⟨ΔH⟩/2), the acceptance of Gaussian ΔH with ⟨e^−ΔH⟩ = 1. Point size: L; shape: '
                    'mass. Streams far from the curve have non-Gaussian ΔH (tails, spikes).')
+
+
+@st.cache_data(show_spinner=False, max_entries=1024)
+def volume_point(path: str, mtime: int, key: tuple) -> dict | None:
+    """Production averages of one stream for the fixed-β comparison (production errors)."""
+    stream = next(s for s in all_streams() if s.path == path)
+    data = _stream_data(path, mtime)
+    every = int((data['meta'].get('checkpoint') or {}).get('frequency') or 10)
+    production = ~thermalization_mask(data, None)
+    if production.sum() < 8:
+        return None
+    c = data['columns']
+    dh = c['dH'][production]
+    plaquette = 0.5*(c['spatial plaquette'] + c['temporal plaquette'])[production]
+    row = {'stream': stream.name, 'L': stream.L, 'am': stream.mass, 'action': stream.action,
+           'trajectories': int(production.sum()), 'acceptance rate': float(np.nanmean(c['acceptance'][production]))}
+    for name, y in (('dH', dh), ('dH²', dh*dh), ('exp(−dH)', np.exp(-dh)), ('plaquette', plaquette)):
+        s = series_stats(y, every, key)
+        row[name], row[f'{name} error'] = s['mean'], s.get('error', np.nan)
+    return row
+
+
+def fixed_beta_page() -> None:
+    style()
+    st.markdown(f'### {TITLE}')
+    streams = [s for s in all_streams() if not s.fork]
+    if not streams:
+        st.error('No catalogue files found.')
+        if os.path.exists(NOT_FOUND):
+            st.image(NOT_FOUND)
+        return
+    side = st.sidebar
+    side.markdown('### Ensemble parameters')
+    betas = sorted({s.beta for s in streams}, reverse=True)
+    if 'fixed_beta' not in st.session_state:  # start at the coupling with the most ensembles
+        st.session_state['fixed_beta'] = max(betas, key=lambda b: (len({(s.L, s.mass) for s in streams
+                                                                         if s.beta == b}), -b))
+    beta = side.selectbox('β = 6/g₀²', betas, format_func=lambda b: f'{b:g}', key='fixed_beta')
+    pool = [s for s in streams if s.beta == beta]
+    side.markdown('### Action types')
+    chosen = []
+    for (L, mass) in sorted({(s.L, s.mass) for s in pool}):
+        options = sorted({s.action for s in pool if s.L == L and s.mass == mass})
+        action = options[0]
+        if len(options) > 1:
+            action = side.segmented_control(f'{L}³ / am = {mass:g}', options,
+                                            default='HISQ' if 'HISQ' in options else options[0],
+                                            key=f'action_{beta}_{L}_{mass}') or options[0]
+        chosen += [s for s in pool if s.L == L and s.mass == mass and s.action == action]
+    st.markdown(f'<div class="hero"><div class="eyebrow">All volumes</div><div class="title">β = {beta:g}</div>'
+                f'<div class="meta">Main streams at this coupling, production trajectories only; production '
+                f'errors.</div></div>', unsafe_allow_html=True)
+    key = calibration_key()
+    rows = [r for s in chosen if (r := volume_point(s.path, os.stat(s.path).st_mtime_ns, key)) is not None]
+    if not rows:
+        st.info('No stream at this coupling has production trajectories yet.')
+        return
+    frame = pd.DataFrame(rows)
+    panels = [('acceptance rate', None, None, [0, 1]), ('dH', 'dH error', 0.0, None),
+              ('dH²', 'dH² error', None, None), ('exp(−dH)', 'exp(−dH) error', 1.0, None),
+              ('plaquette', 'plaquette error', None, None)]
+    columns = st.columns(2, gap='large')
+    for i, (value, error, reference, domain) in enumerate(panels):
+        with columns[i % 2]:
+            st.markdown(f'#### {value}')
+            show(ch.across_volumes(frame, value, title=value, error=error, reference=reference,
+                                              y_domain=domain), width='stretch')
+    st.dataframe(frame, hide_index=True, width='stretch', column_config={
+        'acceptance rate': st.column_config.NumberColumn(format='%.4f'),
+        'am': st.column_config.NumberColumn(format='%g')})
 
 
 def error_model_page() -> None:
@@ -992,15 +1500,56 @@ def error_model_page() -> None:
         text = alt.Chart(frame).mark_text(fontSize=11).encode(
             x='n:O', y=alt.Y('τ bin:N', sort=bins), text=alt.Text('F:Q', format='.2f'),
             color=alt.condition(alt.datum.F > 2.2, alt.value('#ffffff'), alt.value('#191919')))
-        st.altair_chart((chart + text).properties(height=200), width='stretch')
+        show((chart + text).properties(height=200), name='error of error F(n, tau)', width='stretch')
         st.caption('F multiplies the slow-mode-corrected Bartlett variance of a history of n configurations whose '
                    'Wolff time falls in the τ bin; it is the mean ratio of the true variance (from the long '
                    'histories) to the estimate on their pieces.')
         with st.expander('Table with errors and piece counts'):
             st.code(cal.table_report.replace('; ', ';\n'), language=None, wrap_lines=True)
+    st.markdown('#### Error on the covariance: fixed-b law of the tier-lag Bartlett estimate')
+    sizes = np.unique(np.round(np.geomspace(40, 4000, 30)).astype(int))
+    rows = []
+    for n in sizes:
+        law = est.fixed_b(int(n), est.lag_for(int(n)))
+        inflation = est.chi2_inflation(int(n), est.lag_for(int(n)), 17, draws=200)
+        rows += [{'N': n, 'value': law.dof, 'quantity': 'degrees of freedom ν'},
+                 {'N': n, 'value': 100*np.sqrt(2/law.dof), 'quantity': 'relative error of a variance (%)'}]
+        rows += [{'N': n, 'value': inflation[d - 1], 'quantity': f'd = {d}'} for d in (1, 9, 17)
+                 if np.isfinite(inflation[d - 1])]
+    frame = pd.DataFrame(rows)
+    left, right = st.columns(2, gap='large')
+    with left:
+        show(ch.lines(frame[frame.quantity.isin(['degrees of freedom ν', 'relative error of a variance (%)'])],
+                                 'N', 'value', 'quantity', title_x='configurations N', title_y='value', log_x=True,
+                                 log_y=True, rules=[(256, 'tier: lag 32 → 64')], height=260), width='stretch')
+    with right:
+        show(ch.lines(frame[frame.quantity.str.startswith('d = ')], 'N', 'value', 'quantity',
+                                 title_x='configurations N', title_y='E[χ²]/d',
+                                 log_x=True, log_y=True, rules=[(256, '')], height=260), width='stretch')
+    st.caption('Left: equivalent degrees of freedom ν = (Σλ)²/Σλ² of the Bartlett estimate at the production tier '
+               'lag, and the relative error √(2/ν) of each variance. Right: expected χ²/d when the fit uses the '
+               'estimated covariance of d correlated points (d = 1 is the factor for each term of an uncorrelated '
+               'fit). The law depends only on N and the lag, not on the data.')
+
+
+def overview_with_export() -> None:
+    overview_page()
+    export_panel('all-ensembles')
+
+
+def fixed_beta_with_export() -> None:
+    fixed_beta_page()
+    export_panel(f"beta-{st.session_state.get('fixed_beta', '')}")
+
+
+def error_model_with_export() -> None:
+    error_model_page()
+    export_panel('error-model')
 
 
 pages = [st.Page(ensemble_page, title='Ensemble', icon=':material/blur_on:', default=True, url_path='ensemble'),
-         st.Page(overview_page, title='All ensembles', icon=':material/grid_view:', url_path='overview'),
-         st.Page(error_model_page, title='Error model', icon=':material/functions:', url_path='errors')]
+         st.Page(overview_with_export, title='All ensembles', icon=':material/grid_view:', url_path='overview'),
+         st.Page(fixed_beta_with_export, title='All volumes at fixed β', icon=':material/stacked_line_chart:',
+                 url_path='volumes'),
+         st.Page(error_model_with_export, title='Error model', icon=':material/functions:', url_path='errors')]
 st.navigation(pages).run()
