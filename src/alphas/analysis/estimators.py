@@ -2,7 +2,8 @@
 
 Everything here is vectorized numpy on histories shaped (configurations,) or (configurations, columns).
 
-Production errors are the GradientFlowRGToolkit's SlowModeTieredBartlett with error_of_error, configured as in the
+Production errors are the GradientFlowRGToolkit's SlowModeTieredBartlett with error_of_error (each variance times
+F(n, tau) = E[true/estimated variance], which corrects the bias and the scatter of the estimate), configured as in the
 production analysis (nf4.ipynb): tiers ((256, 64),), fallback lag 32, relative tolerance 0.25, slow share and time
 and the error-of-error table calibrated on the data at hand (see calibrate). The toolkit is imported from the path in
 data/app-config.json ("toolkit") or ALPHAS_TOOLKIT; without it the production column is not available and the other

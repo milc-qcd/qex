@@ -7,7 +7,8 @@ Data: ../data/*-info.json written by tools/catalogue.py (every ensemble and fork
 Optional: flow bins and the GradientFlowRGToolkit (for the production error model) through ../data/app-config.json;
 see ensembles.py. `python3 ensembles.py prepare` builds the flow caches and the error calibration ahead of time.
 
-Errors. Production errors are the toolkit's SlowModeTieredBartlett with error of error, configured as in the
+Errors. Production errors are the toolkit's SlowModeTieredBartlett with error_of_error (variance times
+F(n, tau) = E[true/estimated variance]), configured as in the
 production analysis and calibrated on the flow data found (beta = 9.5 excluded, as in production). HMC series are
 averaged over each saved-configuration interval (the checkpoint frequency) first, so that the estimator works in
 the same units (configurations) as for the flow observables. Every other estimator is shown next to it.
@@ -924,7 +925,7 @@ def tab_flow(stream, every, key) -> None:
     st.markdown('#### t²E(t)')
     show(ch.lines(frame, 't', 'value', 'observable', title_x='t/a²', title_y='t² E', band=('lo', 'hi'),
                              rules=[(2.0, 'production window'), (10.0, '')], height=300), width='stretch')
-    st.caption(('Error bands: production (slow-mode tiered Bartlett with error of error). ' if cal else
+    st.caption(('Error bands: production (slow-mode tiered Bartlett, variance × F(n, τ)). ' if cal else
                 'Error bands: tier-lag Bartlett (toolkit not found, so no production correction). ') +
                'Symanzik = 5/3 plaquette − 2/3 rectangle, as in production. No finite-lattice normalization.')
 
@@ -962,7 +963,7 @@ def tab_flow(stream, every, key) -> None:
     with right:
         if p is not None:
             frame = pd.concat([pd.DataFrame({'t': tt, 'factor': 1/p.deficit, 'term': '1/deficit (slow mode)'}),
-                               pd.DataFrame({'t': tt, 'factor': p.error_of_error, 'term': 'F (error of error)'}),
+                               pd.DataFrame({'t': tt, 'factor': p.error_of_error, 'term': 'F = E[true/estimated]'}),
                                pd.DataFrame({'t': tt, 'factor': p.error_of_error/p.deficit, 'term': 'total'})])
             show(ch.lines(frame, 't', 'factor', 'term', title_x='t/a²',
                                      title_y='variance multiplier over tier Bartlett', height=230), width='stretch')
@@ -1136,7 +1137,7 @@ def tab_errors(stream, data, production, numbers, every, key) -> None:
             (f"Bartlett, tier lag {s['lag']}", s['bartlett']), (f"over-lugsail, batch {s['lugsail_batch']}", s['lugsail'])]
     if 'production' in s:
         rows.append(('Bartlett / slow-mode deficit', s['bartlett']/s['deficit']))
-        rows.append(('production (× error of error)', s['production']))
+        rows.append(('production (variance × F)', s['production']))
     frame = pd.DataFrame([{'estimator': k, 'error': np.sqrt(v), 'ratio to naive': np.sqrt(v/s['naive'])}
                           for k, v in rows])
     left, right = st.columns([3, 2], gap='large')
@@ -1156,7 +1157,7 @@ def tab_errors(stream, data, production, numbers, every, key) -> None:
         if 'production' in s:
             cols = st.columns(2)
             cols[0].metric('Slow-mode deficit d', f"{s['deficit']:.3f}", 'variance ÷ d', delta_color='off', delta_arrow='off', border=True)
-            cols[1].metric('Error of error F', f"{s['error_of_error']:.2f}", 'variance × F', delta_color='off', delta_arrow='off',
+            cols[1].metric('Variance factor F', f"{s['error_of_error']:.2f}", 'E[true/estimated]', delta_color='off', delta_arrow='off',
                            border=True)
         law = est.fixed_b(len(x), int(s['lag']))
         cols = st.columns(2)
@@ -1186,7 +1187,7 @@ def tab_errors(stream, data, production, numbers, every, key) -> None:
                                  log_x=True, rules=[(s['lag'], 'tier lag'), (int(s['window']), 'Wolff W')],
                                  height=260), width='stretch')
         st.caption('A resolved autocorrelation gives a plateau; an estimator still rising at its chosen window '
-                   'misses part of the variance (the slow-mode correction and error of error account for it in '
+                   'misses part of the variance (the slow-mode correction and the factor F account for it in '
                    'production).')
     with right:
         k = np.arange(0, min(len(g.rho), 120))
@@ -1471,7 +1472,7 @@ def fixed_beta_page() -> None:
 def error_model_page() -> None:
     style()
     st.markdown('<div class="hero"><div class="eyebrow">Production error treatment</div>'
-                '<div class="title">Error model</div><div class="meta">Slow-mode tiered Bartlett with error of error, '
+                '<div class="title">Error model</div><div class="meta">Slow-mode tiered Bartlett, variance × F(n, τ), '
                 'calibrated on the flow data found by this app (β = 9.5 excluded, as in production).</div></div>',
                 unsafe_allow_html=True)
     cal = calibration()
@@ -1487,7 +1488,7 @@ def error_model_page() -> None:
     st.markdown('#### Calibration')
     st.code(cal.report.replace('; ', ';\n'), language=None, wrap_lines=True)
     if cal.table is not None:
-        st.markdown('#### Error of the error: F(n, τ) = E[true / estimated variance]')
+        st.markdown('#### Variance factor F(n, τ) = E[true / estimated variance]')
         table = np.asarray(cal.table.values, float)
         edges = cal.table.edges
         bins = [f'τ ∈ [{a:g}, {b:g})' for a, b in zip(edges[:-1], edges[1:])]
@@ -1500,10 +1501,13 @@ def error_model_page() -> None:
         text = alt.Chart(frame).mark_text(fontSize=11).encode(
             x='n:O', y=alt.Y('τ bin:N', sort=bins), text=alt.Text('F:Q', format='.2f'),
             color=alt.condition(alt.datum.F > 2.2, alt.value('#ffffff'), alt.value('#191919')))
-        show((chart + text).properties(height=200), name='error of error F(n, tau)', width='stretch')
+        show((chart + text).properties(height=200), name='variance factor F(n, tau)', width='stretch')
         st.caption('F multiplies the slow-mode-corrected Bartlett variance of a history of n configurations whose '
-                   'Wolff time falls in the τ bin; it is the mean ratio of the true variance (from the long '
-                   'histories) to the estimate on their pieces.')
+                   'Wolff time falls in the τ bin. It is the mean, over pieces of the long histories, of the ratio '
+                   'of the true variance (the full history, scaled to n) to the piece\'s estimate. A mean of '
+                   'inverse ratios corrects both the bias of the estimate and its scatter (the error of the error): '
+                   'an unbiased estimate with ν degrees of freedom alone gives ν/(ν−2). F is not the error of the '
+                   'error itself; with it the expected χ² per point is 1.')
         with st.expander('Table with errors and piece counts'):
             st.code(cal.table_report.replace('; ', ';\n'), language=None, wrap_lines=True)
     st.markdown('#### Error on the covariance: fixed-b law of the tier-lag Bartlett estimate')
